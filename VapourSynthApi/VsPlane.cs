@@ -3,7 +3,7 @@ namespace HanumanInstitute.VapourSynthApi;
 /// <summary>
 /// Provides a video-plane view whose native access is guarded by its owning frame.
 /// </summary>
-public sealed class VsPlane
+public class VsPlane
 {
     private readonly VsFrame _frame;
 

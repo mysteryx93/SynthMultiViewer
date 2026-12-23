@@ -50,7 +50,7 @@ public static class ComboBoxCommit
     /// </summary>
     public static void SetEnabled(ComboBox combo, bool value) => combo.SetValue(EnabledProperty, value);
 
-    private sealed class Subscription : IDisposable
+    private class Subscription : IDisposable
     {
         private readonly ComboBox _combo;
         private readonly IDisposable _dropDown;

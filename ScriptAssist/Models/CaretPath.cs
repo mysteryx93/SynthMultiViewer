@@ -3,7 +3,7 @@ namespace HanumanInstitute.ScriptAssist;
 /// <summary>
 /// The expression to the left of the caret and the identifier being typed.
 /// </summary>
-public sealed class CaretPath
+internal class CaretPath
 {
     /// <summary>
     /// Gets the UTF-16 start of the identifier being replaced.

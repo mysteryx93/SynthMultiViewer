@@ -7,7 +7,7 @@ namespace HanumanInstitute.SynthMultiViewer.Services;
 /// <summary>
 /// Probes the VapourSynth and AviSynth libraries the process loader opens.
 /// </summary>
-public sealed class FrameworkDetectionService : IFrameworkDetectionService
+public class FrameworkDetectionService : IFrameworkDetectionService
 {
     private readonly IScriptLanguageFactory? _languages;
 
@@ -63,8 +63,8 @@ public sealed class FrameworkDetectionService : IFrameworkDetectionService
         }
 
         _languages.IsEnabled = settings.EnhanceEditorWithAutoComplete;
-        _languages.Configure(ScriptLanguageFactory.VapourSynth, vapourSynthPath ?? "");
-        _languages.Configure(ScriptLanguageFactory.AviSynth, aviSynthPath ?? "");
+        _languages.Configure(ScriptLanguage.VapourSynth, vapourSynthPath ?? "");
+        _languages.Configure(ScriptLanguage.AviSynth, aviSynthPath ?? "");
     }
 
     private static FrameworkInstall CreateInstall(

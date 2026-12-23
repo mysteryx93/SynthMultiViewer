@@ -116,9 +116,7 @@ public static class ScriptPackages
         }
 
         var name = files.GetPathWithoutExtension(file);
-        if (!ParameterNames.IsPythonImportName(name) ||
-            name.Equals("vapoursynth", StringComparison.OrdinalIgnoreCase) ||
-            names.Contains(name))
+        if (!IsDiscoverableName(name) || names.Contains(name))
         {
             return;
         }
@@ -138,6 +136,11 @@ public static class ScriptPackages
         foreach (var raw in metadata.Split('\n'))
         {
             var line = raw.TrimEnd('\r');
+            if (line.Length == 0)
+            {
+                break;
+            }
+
             if (line.StartsWith("Name:", StringComparison.OrdinalIgnoreCase))
             {
                 name = line[5..].Trim();
@@ -165,32 +168,23 @@ public static class ScriptPackages
         if (top != null)
         {
             var fromTop = new List<string>();
-            var start = 0;
-            while (start < top.Length)
+            foreach (var range in top.AsSpan().Split('\n'))
             {
                 token.ThrowIfCancellationRequested();
-                var end = top.IndexOf('\n', start);
-                if (end < 0)
-                {
-                    end = top.Length;
-                }
-
-                var line = top.AsSpan(start, end - start).TrimEnd('\r').Trim().ToString();
-                start = end + 1;
-                if (!line.HasText() || line[0] == '#')
+                var line = top.AsSpan(range).Trim();
+                if (line.IsEmpty || line[0] == '#')
                 {
                     continue;
                 }
 
-                var module = line.Replace('\\', '/');
+                var module = line.ToString().Replace('\\', '/');
                 var slash = module.IndexOf('/');
                 if (slash >= 0)
                 {
                     module = module[..slash];
                 }
 
-                if (ParameterNames.IsPythonImportName(module) &&
-                    !module.Equals("vapoursynth", StringComparison.OrdinalIgnoreCase))
+                if (IsDiscoverableName(module))
                 {
                     fromTop.Add(module);
                 }
@@ -223,23 +217,10 @@ public static class ScriptPackages
         var modules = new List<string>();
         var hasFile = false;
         var hasPython = false;
-        var start = 0;
-        while (start < record.Length)
+        foreach (var range in record.AsSpan().Split('\n'))
         {
             token.ThrowIfCancellationRequested();
-            var end = record.IndexOf('\n', start);
-            if (end < 0)
-            {
-                end = record.Length;
-            }
-
-            var line = record.AsSpan(start, end - start);
-            if (line.Length > 0 && line[^1] == '\r')
-            {
-                line = line[..^1];
-            }
-
-            start = end + 1;
+            var line = record.AsSpan(range).TrimEnd('\r');
             var comma = line.IndexOf(',');
             var path = (comma < 0 ? line : line[..comma]).Trim();
             if (path.Length == 0)
@@ -270,8 +251,7 @@ public static class ScriptPackages
             var module = slash < 0 ? WithoutExtension(normalized) : normalized[..slash];
             if (module.EndsWith(".dist-info", StringComparison.OrdinalIgnoreCase) ||
                 module.EndsWith(".egg-info", StringComparison.OrdinalIgnoreCase) ||
-                module.Equals("vapoursynth", StringComparison.OrdinalIgnoreCase) ||
-                !ParameterNames.IsPythonImportName(module) ||
+                !IsDiscoverableName(module) ||
                 modules.Contains(module, StringComparer.Ordinal))
             {
                 continue;
@@ -311,12 +291,16 @@ public static class ScriptPackages
 
     private static void TryAddName(SortedSet<string> names, string name)
     {
-        if (ParameterNames.IsPythonImportName(name) &&
-            !name.Equals("vapoursynth", StringComparison.OrdinalIgnoreCase))
+        if (IsDiscoverableName(name))
         {
             names.Add(name);
         }
     }
+
+    // Excludes the native module and names Python cannot import.
+    private static bool IsDiscoverableName(string name) =>
+        ParameterNames.IsPythonImportName(name) &&
+        !name.Equals("vapoursynth", StringComparison.OrdinalIgnoreCase);
 
     private static readonly LexerOptions MentionLexer = new()
     {
@@ -382,11 +366,7 @@ public static class ScriptPackages
         {
             return files.Directory.Exists(path);
         }
-        catch (System.IO.IOException)
-        {
-            return false;
-        }
-        catch (UnauthorizedAccessException)
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
         {
             return false;
         }
@@ -399,11 +379,7 @@ public static class ScriptPackages
         {
             items = files.Directory.EnumerateDirectories(root);
         }
-        catch (System.IO.IOException)
-        {
-            yield break;
-        }
-        catch (UnauthorizedAccessException)
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
         {
             yield break;
         }
@@ -422,11 +398,7 @@ public static class ScriptPackages
         {
             items = files.Directory.EnumerateFiles(root, pattern);
         }
-        catch (System.IO.IOException)
-        {
-            yield break;
-        }
-        catch (UnauthorizedAccessException)
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
         {
             yield break;
         }
@@ -444,11 +416,7 @@ public static class ScriptPackages
         {
             enumerator = items.GetEnumerator();
         }
-        catch (System.IO.IOException)
-        {
-            yield break;
-        }
-        catch (UnauthorizedAccessException)
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
         {
             yield break;
         }
@@ -463,11 +431,7 @@ public static class ScriptPackages
                 {
                     next = enumerator.MoveNext();
                 }
-                catch (System.IO.IOException)
-                {
-                    yield break;
-                }
-                catch (UnauthorizedAccessException)
+                catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
                 {
                     yield break;
                 }
@@ -488,11 +452,7 @@ public static class ScriptPackages
         {
             return files.File.Exists(path);
         }
-        catch (System.IO.IOException)
-        {
-            return false;
-        }
-        catch (UnauthorizedAccessException)
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
         {
             return false;
         }
@@ -504,11 +464,7 @@ public static class ScriptPackages
         {
             return files.File.Exists(path) ? files.File.ReadAllText(path) : null;
         }
-        catch (System.IO.IOException)
-        {
-            return null;
-        }
-        catch (UnauthorizedAccessException)
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
         {
             return null;
         }
@@ -528,11 +484,7 @@ public static class ScriptPackages
             var read = stream.Read(buffer, 0, buffer.Length);
             return Encoding.UTF8.GetString(buffer, 0, read);
         }
-        catch (System.IO.IOException)
-        {
-            return null;
-        }
-        catch (UnauthorizedAccessException)
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
         {
             return null;
         }

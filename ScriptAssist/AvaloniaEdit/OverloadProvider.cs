@@ -6,7 +6,7 @@ namespace HanumanInstitute.ScriptAssist.AvaloniaEdit;
 /// <summary>
 /// Presents overloads and the active parameter in the shared insight window.
 /// </summary>
-public sealed class OverloadProvider : IOverloadProvider
+internal class OverloadProvider : IOverloadProvider
 {
     private readonly AssistTipSize _size;
     private CallInsight _insight;
@@ -29,7 +29,7 @@ public sealed class OverloadProvider : IOverloadProvider
     {
         _insight = insight;
         _size = size.CheckNotNull();
-        _selected = FirstMatchingOverload(insight);
+        _selected = insight.FirstMatchingOverload();
     }
 
     /// <inheritdoc />
@@ -86,7 +86,7 @@ public sealed class OverloadProvider : IOverloadProvider
         }
         else
         {
-            _selected = FirstMatchingOverload(insight);
+            _selected = insight.FirstMatchingOverload();
             _explicit = false;
         }
 
@@ -136,55 +136,30 @@ public sealed class OverloadProvider : IOverloadProvider
     {
         if (selected < 0)
         {
-            selected = FirstMatchingOverload(insight);
+            selected = insight.FirstMatchingOverload();
         }
 
         selected = selected.Clamp(0, Math.Max(0, insight.Overloads.Count - 1));
-        var overload = insight.Overloads[selected];
-        var parameters = overload.Parameters;
-        if (parameters == null)
+        var signature = insight.Overloads[selected].DeclaredParameters;
+        if (signature == null)
         {
             return "Parameters unknown";
         }
 
+        var parameters = signature.Slots;
         if (parameters.Length == 0)
         {
             return "No parameters";
         }
 
         var index = insight.GetActiveParameter(selected);
-        if (index >= 0 && index < parameters.Length && !ParameterNames.IsSeparator(parameters[index]))
+        if ((uint)index < (uint)parameters.Length && parameters[index].Kind != ParameterKind.Separator)
         {
-            return "Parameter " + SlotNumber(parameters, index) + ": " + parameters[index];
-        }
-
-        if (insight.Keyword == null && Repeats(parameters[^1]))
-        {
-            return "Parameter " + parameters.Length + ": " + parameters[^1];
+            var parameter = parameters[index];
+            return "Parameter " + parameter.Ordinal + ": " + parameter.Text;
         }
 
         return "No more parameters";
-    }
-
-    internal static int FirstMatchingOverload(CallInsight insight)
-    {
-        for (var i = 0; i < insight.Overloads.Count; i++)
-        {
-            var parameters = insight.Overloads[i].Parameters;
-            if (parameters == null)
-            {
-                return i;
-            }
-
-            var index = insight.GetActiveParameter(i);
-            if (index >= 0 && index < parameters.Length ||
-                insight.Keyword == null && parameters.Length > 0 && Repeats(parameters[^1]))
-            {
-                return i;
-            }
-        }
-
-        return 0;
     }
 
     private static bool SameCall(CallInsight left, CallInsight right)
@@ -240,31 +215,5 @@ public sealed class OverloadProvider : IOverloadProvider
         }
 
         return true;
-    }
-
-    private static int SlotNumber(string[] parameters, int physical)
-    {
-        var n = 0;
-        for (var i = 0; i <= physical && i < parameters.Length; i++)
-        {
-            if (!ParameterNames.IsSeparator(parameters[i]))
-            {
-                n++;
-            }
-        }
-
-        return Math.Max(n, 1);
-    }
-
-    private static bool Repeats(string parameter)
-    {
-        var type = parameter;
-        var space = parameter.IndexOf(' ');
-        if (space >= 0)
-        {
-            type = parameter[..space];
-        }
-
-        return type.EndsWith('*') || type.EndsWith('+') || type.Contains("[]", StringComparison.Ordinal);
     }
 }

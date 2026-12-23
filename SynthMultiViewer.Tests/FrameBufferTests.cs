@@ -369,7 +369,7 @@ public class FrameBufferTests
         return FrameBuffer.CopyFrom(source.Address, 6, 4, 2);
     }
 
-    private sealed class NativeBuffer : IDisposable
+    private class NativeBuffer : IDisposable
     {
         public NativeBuffer(int size)
         {

@@ -199,7 +199,7 @@ public class ZoomViewerTests
 
     private static void AssertNear(double expected, double actual) => Assert.InRange(actual, expected - 1, expected + 1);
 
-    private sealed class ViewerFixture : IDisposable
+    private class ViewerFixture : IDisposable
     {
         private readonly WriteableBitmap _bitmap = new(
             new(80, 40), new(96, 96), PixelFormat.Bgra8888, AlphaFormat.Opaque);

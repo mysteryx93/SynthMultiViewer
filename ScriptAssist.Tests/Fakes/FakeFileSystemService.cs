@@ -3,7 +3,7 @@ using HanumanInstitute.ScriptAssist.Services;
 
 namespace HanumanInstitute.ScriptAssist.Tests;
 
-internal sealed class FakeFileSystemService : FileSystemService
+internal class FakeFileSystemService : FileSystemService
 {
     public FakeFileSystemService() : this(new Dictionary<string, MockFileData>())
     {

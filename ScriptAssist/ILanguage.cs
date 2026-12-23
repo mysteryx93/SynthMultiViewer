@@ -3,7 +3,7 @@ namespace HanumanInstitute.ScriptAssist;
 /// <summary>
 /// A catalog-driven language profile.
 /// </summary>
-public interface ILanguage
+internal interface ILanguage
 {
     /// <summary>
     /// Gets comment and string rules.
@@ -21,9 +21,9 @@ public interface ILanguage
     IReadOnlyList<Symbol> Keywords { get; }
 
     /// <summary>
-    /// Collects assignments, aliases, and buffer-declared functions from original editor text.
+    /// Collects assignments, aliases, and buffer-declared functions from a prepared document.
     /// </summary>
-    DocumentBindings Bind(string text, IReadOnlyList<Symbol> catalog, CancellationToken token,
+    DocumentBindings Bind(PreparedDocument document, IReadOnlyList<Symbol> catalog, CancellationToken token,
         string? documentPath = null);
 
     /// <summary>
@@ -42,26 +42,44 @@ public interface ILanguage
     CallResolution? ResolveCall(IReadOnlyList<PathSegment> callee, DocumentBindings bindings, IReadOnlyList<Symbol> catalog);
 
     /// <summary>
-    /// Describes the identifier at the caret, or null when nothing useful is known.
+    /// Returns true when the first catalog clip is supplied by <c>last</c> or the receiver,
+    /// not by the argument under the caret.
     /// </summary>
-    HoverInfo? Hover(string code, CaretPath path, DocumentBindings bindings, IReadOnlyList<Symbol> catalog);
+    bool OmitsFirstClip(CallResolution resolved, Symbol overload, string firstArgument, DocumentBindings bindings,
+        CancellationToken token) => resolved.ImplicitReceiver;
 
     /// <summary>
-    /// Ranks a member for completion on <paramref name="receiver"/>. Higher values sort first.
+    /// Describes the identifier at the caret, or null when nothing useful is known.
+    /// <paramref name="call"/> is the call already resolved around it.
     /// </summary>
-    double CompletionPriority(Symbol symbol, TypeRef receiver) => 0;
+    HoverInfo? Hover(string code, CaretPath path, DocumentBindings bindings, IReadOnlyList<Symbol> catalog,
+        CallWalk call);
 
     /// <summary>
     /// Returns the argument name for a catalog or header parameter string.
     /// </summary>
-    string? ParameterName(string parameter) => null;
+    string? ParameterName(string parameter);
 
     /// <summary>
     /// Projects catalog symbols and the current snapshot into explorer groups.
-    /// Extra installed packages may be loaded through includes; they are not bound into
-    /// <paramref name="bindings"/>.
+    /// Unimported packages are listed without entering completion.
     /// </summary>
-    IReadOnlyList<BrowseGroup> Browse(IReadOnlyList<Symbol> catalog, DocumentBindings bindings, string text,
-        CancellationToken token = default, string? documentPath = null,
-        IReadOnlyList<string>? extraPackages = null) => [];
+    IReadOnlyList<BrowseGroup> Browse(IReadOnlyList<Symbol> catalog, DocumentBindings bindings,
+        CancellationToken token, string? documentPath);
+
+    /// <summary>
+    /// Plans how an explorer function is written at the caret, or returns null when the document cannot call it there.
+    /// </summary>
+    InsertionPlan? PlanInsert(BrowseFunction function, string text, int caret, DocumentBindings bindings,
+        IReadOnlyList<Symbol> catalog, CancellationToken token, string? documentPath);
+
+    /// <summary>
+    /// Drops remembered includes and other bind-lifetime caches.
+    /// </summary>
+    void Invalidate();
+
+    /// <summary>
+    /// Drops the include working set for a document that is no longer retained.
+    /// </summary>
+    void ReleaseDocument(string? documentPath);
 }

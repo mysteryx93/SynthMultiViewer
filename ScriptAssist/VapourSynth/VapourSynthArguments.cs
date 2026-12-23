@@ -3,13 +3,8 @@ namespace HanumanInstitute.ScriptAssist.VapourSynth;
 /// <summary>
 /// Reads VapourSynth catalog argument strings.
 /// </summary>
-public static class VapourSynthArguments
+internal static class VapourSynthArguments
 {
-    /// <summary>
-    /// Gets whether the first argument is a video or audio node.
-    /// </summary>
-    public static bool TakesNode(Symbol symbol) => TakesVideo(symbol) || TakesAudio(symbol);
-
     /// <summary>
     /// Gets whether the first argument is a video node.
     /// </summary>

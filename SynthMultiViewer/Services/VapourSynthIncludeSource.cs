@@ -6,7 +6,7 @@ namespace HanumanInstitute.SynthMultiViewer.Services;
 /// <summary>
 /// Follows VapourSynth Python imports from the script directory, plugin folders, and site-packages.
 /// </summary>
-internal sealed class VapourSynthIncludeSource(IFileSystemService files) : IIncludeSource
+internal class VapourSynthIncludeSource(IFileSystemService files) : IIncludeSource
 {
     private static readonly Lock RootsGate = new();
     private static string[]? _vsRoots;

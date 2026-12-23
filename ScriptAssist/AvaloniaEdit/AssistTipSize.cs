@@ -3,7 +3,7 @@ namespace HanumanInstitute.ScriptAssist.AvaloniaEdit;
 /// <summary>
 /// Wrap and truncation limits for a completion hint or hover tooltip.
 /// </summary>
-public sealed class AssistTipSize
+internal class AssistTipSize
 {
     /// <summary>
     /// Default completion side-panel size.

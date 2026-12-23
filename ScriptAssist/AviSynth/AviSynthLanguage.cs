@@ -3,8 +3,7 @@ namespace HanumanInstitute.ScriptAssist.AviSynth;
 /// <summary>
 /// Catalog-driven AviSynth profile: <c>last</c>, implicit first clip, and internals.
 /// </summary>
-public sealed class AviSynthLanguage : ILanguage, IPreparedLanguage, IRefreshableLanguage, IContextHover,
-    ICallReceiver
+internal class AviSynthLanguage : ILanguage
 {
     private readonly IIncludeSource? _read;
     /// <summary>
@@ -48,128 +47,85 @@ public sealed class AviSynthLanguage : ILanguage, IPreparedLanguage, IRefreshabl
     ];
 
     /// <inheritdoc />
-    internal IncludeCache Includes { get; } = new();
-
-    void IRefreshableLanguage.Invalidate() => Includes.Clear();
-
-    void IRefreshableLanguage.ReleaseDocument(string? documentPath) => Includes.Release(documentPath);
+    internal IncludeCache<AviSynthInclude> Includes { get; } = new();
 
     /// <inheritdoc />
-    public DocumentBindings Bind(string text, IReadOnlyList<Symbol> catalog, CancellationToken token,
-        string? documentPath = null)
-    {
-        return AviSynthBinder.Bind(PreparedDocument.Create(text, Lexer, token, this), catalog, Lexer, token,
-            documentPath, _read, Includes);
-    }
+    public void Invalidate() => Includes.Clear();
 
-    DocumentBindings IPreparedLanguage.Bind(PreparedDocument prepared, IReadOnlyList<Symbol> catalog,
-        CancellationToken token, string? documentPath) =>
-        AviSynthBinder.Bind(prepared, catalog, Lexer, token, documentPath, _read, Includes);
+    /// <inheritdoc />
+    public void ReleaseDocument(string? documentPath) => Includes.Release(documentPath);
+
+    /// <inheritdoc />
+    public DocumentBindings Bind(PreparedDocument document, IReadOnlyList<Symbol> catalog, CancellationToken token,
+        string? documentPath = null) =>
+        AviSynthBinder.Bind(document, Lexer, token, documentPath, _read, Includes);
 
     /// <inheritdoc />
     public string? ParameterName(string parameter) => ParameterNames.OfAviSynth(parameter);
 
     /// <inheritdoc />
-    public IReadOnlyList<BrowseGroup> Browse(IReadOnlyList<Symbol> catalog, DocumentBindings bindings, string text,
-        CancellationToken token = default, string? documentPath = null,
-        IReadOnlyList<string>? extraPackages = null)
+    public IReadOnlyList<BrowseGroup> Browse(IReadOnlyList<Symbol> catalog, DocumentBindings bindings,
+        CancellationToken token, string? documentPath)
     {
-        var internalFunctions = new List<BrowseFunction>();
-        var plugin = new List<BrowseFunction>();
-        var autoload = new List<BrowseFunction>();
-        var internalSeen = new HashSet<string>(StringComparer.Ordinal);
-        var pluginSeen = new HashSet<string>(StringComparer.Ordinal);
-        var autoloadSeen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var symbol in catalog)
-        {
-            token.ThrowIfCancellationRequested();
-            if (symbol.Kind != SymbolKind.Function)
-            {
-                continue;
-            }
-
-            var item = new BrowseFunction(symbol.DisplayName, symbol.Signature, symbol.DisplayName + "()");
-            if (symbol.Group == "Internal")
-            {
-                AddUnique(internalFunctions, item, symbol, internalSeen);
-            }
-            else if (symbol.Group == "Plugin")
-            {
-                AddUnique(plugin, item, symbol, pluginSeen);
-            }
-            else
-            {
-                AddUnique(autoload, item, symbol, autoloadSeen);
-            }
-        }
-
-        internalFunctions.Sort(CompareFunctions);
-        plugin.Sort(CompareFunctions);
-        autoload.Sort(CompareFunctions);
         var groups = new List<BrowseGroup>();
-        Add(groups, "This file", Calls(bindings.BufferSymbols), BrowseGroupKind.Local);
-        Add(groups, "Internal", internalFunctions, BrowseGroupKind.Internal);
-        Add(groups, "Plugin", plugin, BrowseGroupKind.Plugin);
-        Add(groups, "Autoload", autoload, BrowseGroupKind.Module);
+        Add("This file", bindings.BufferSymbols, BrowseGroupKind.Local);
+        Add("Internal", catalog.Where(symbol => symbol.Group == "Internal"), BrowseGroupKind.Internal);
+        Add("Plugin", catalog.Where(symbol => symbol.Group == "Plugin"), BrowseGroupKind.Plugin);
+        Add("Autoload", catalog.Where(symbol => symbol.Group is not ("Internal" or "Plugin")), BrowseGroupKind.Module);
         return groups;
-    }
 
-    private static void Add(List<BrowseGroup> groups, string name, IReadOnlyList<BrowseFunction> functions,
-        BrowseGroupKind kind)
-    {
-        if (functions.Count > 0)
+        void Add(string name, IEnumerable<Symbol> symbols, BrowseGroupKind kind)
         {
-            groups.Add(new(name, functions, Kind: kind));
+            var functions = Calls(symbols, kind == BrowseGroupKind.Local ? BrowseOrigin.Document : BrowseOrigin.Native, token);
+            if (functions.Count > 0)
+            {
+                groups.Add(new(name, functions, Kind: kind));
+            }
         }
     }
 
-    private static IReadOnlyList<BrowseFunction> Calls(IReadOnlyList<Symbol> symbols)
+    /// <inheritdoc />
+    public InsertionPlan? PlanInsert(BrowseFunction function, string text, int caret, DocumentBindings bindings,
+        IReadOnlyList<Symbol> catalog, CancellationToken token, string? documentPath)
+    {
+        var changed = PreparedDocument.Create(text.Insert(caret, function.InsertText), Lexer, token, this);
+        if (InsertedCall.Read(changed, function.InsertText, caret, this, token) is not { } callee ||
+            ResolveCall(callee, bindings.At(caret), catalog) == null)
+        {
+            return null;
+        }
+
+        // A declaration in this file replaces the catalog function. An included copy stands in for it.
+        var available = function.Origin == BrowseOrigin.Document
+            ? bindings.BufferSymbols.Any(Matches)
+            : catalog.Any(Matches) && !bindings.BufferSymbols.Any(symbol => symbol.Offset != null && Matches(symbol));
+        return available ? InsertionPlan.Create(function, caret) : null;
+
+        bool Matches(Symbol symbol) =>
+            symbol.Kind == SymbolKind.Function && symbol.DisplayName.Equals(function.Name, Comparison);
+    }
+
+    // Lists each distinct overload once, ordered by name.
+    private static List<BrowseFunction> Calls(IEnumerable<Symbol> symbols, BrowseOrigin origin, CancellationToken token)
     {
         var items = new List<BrowseFunction>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var seen = new HashSet<Symbol>(OverloadComparer.Instance);
         foreach (var symbol in symbols)
         {
-            if (symbol.Kind != SymbolKind.Function)
+            token.ThrowIfCancellationRequested();
+            if (symbol.Kind == SymbolKind.Function && seen.Add(symbol))
             {
-                continue;
+                items.Add(new(symbol.DisplayName, symbol.Signature, symbol.DisplayName + "()", symbol.Offset) { Origin = origin });
             }
-
-            AddUnique(items, new(symbol.DisplayName, symbol.Signature, symbol.DisplayName + "()",
-                Offset: symbol.Offset), symbol, seen);
         }
 
-        items.Sort(CompareFunctions);
+        items.Sort((left, right) => string.Compare(left.Name, right.Name, StringComparison.OrdinalIgnoreCase));
         return items;
     }
 
-    private static void AddUnique(List<BrowseFunction> items, BrowseFunction item, Symbol symbol, HashSet<string> seen)
-    {
-        if (!seen.Add(OverloadKey(symbol)))
-        {
-            return;
-        }
-
-        items.Add(item);
-    }
-
-    private static string OverloadKey(Symbol symbol)
-    {
-        var name = symbol.Name.ToUpperInvariant();
-        var last = symbol.ImplicitLast ? "1" : "0";
-        if (symbol.Parameters == null)
-        {
-            return name + "\x1e" + last;
-        }
-
-        return string.Concat(name, "\x1e", last, "\x1e", string.Join('\x1f', symbol.Parameters));
-    }
-
-    private static int CompareFunctions(BrowseFunction left, BrowseFunction right) =>
-        string.Compare(left.Name, right.Name, StringComparison.OrdinalIgnoreCase);
-
     /// <inheritdoc />
     public TypeRef TypeOf(IReadOnlyList<PathSegment> segments, DocumentBindings bindings, IReadOnlyList<Symbol> catalog) =>
-        AviSynthTypeWalker.TypeOf(segments, bindings, catalog);
+        segments.Count == 0 ? TypeRef.Root : AviSynthTypeWalker.TypeOf(segments, ValueVisibility(bindings));
 
     /// <inheritdoc />
     public IReadOnlyList<Symbol> Members(TypeRef type, IReadOnlyList<Symbol> catalog, DocumentBindings bindings)
@@ -193,7 +149,7 @@ public sealed class AviSynthLanguage : ILanguage, IPreparedLanguage, IRefreshabl
             }
 
             shadowed.Add(symbol.Name);
-            if (AviSynthTypes.TakesClip(symbol))
+            if (AviSynthTypes.AcceptsClip(symbol))
             {
                 items.Add(symbol);
             }
@@ -206,7 +162,7 @@ public sealed class AviSynthLanguage : ILanguage, IPreparedLanguage, IRefreshabl
                 continue;
             }
 
-            if (AviSynthTypes.TakesClip(symbol))
+            if (AviSynthTypes.AcceptsClip(symbol))
             {
                 items.Add(symbol);
             }
@@ -222,28 +178,17 @@ public sealed class AviSynthLanguage : ILanguage, IPreparedLanguage, IRefreshabl
 
         var name = callee[^1].Name;
         var implicitClip = callee.Count > 1;
-        if (implicitClip && !ReceiverTakesMembers(Prefix(callee), bindings, catalog))
+        if (implicitClip && !ReceiverTakesMembers(Prefix(callee), bindings))
         {
             return null;
         }
 
         var matches = new List<Symbol>();
-        foreach (var symbol in bindings.BufferSymbols)
+        foreach (var symbol in VisibleFunctions(name, bindings, catalog))
         {
-            if (symbol.Kind == SymbolKind.Function && symbol.Name.Equals(name, Comparison))
+            if ((!implicitClip || AviSynthTypes.AcceptsClip(symbol)) && !matches.Contains(symbol, OverloadComparer.Instance))
             {
-                AddOverload(matches, symbol);
-            }
-        }
-
-        if (matches.Count == 0)
-        {
-            foreach (var symbol in catalog)
-            {
-                if (symbol.Kind == SymbolKind.Function && symbol.Name.Equals(name, Comparison))
-                {
-                    AddOverload(matches, symbol);
-                }
+                matches.Add(symbol);
             }
         }
 
@@ -255,82 +200,92 @@ public sealed class AviSynthLanguage : ILanguage, IPreparedLanguage, IRefreshabl
         return new() { Overloads = matches, ImplicitReceiver = implicitClip };
     }
 
-    bool ICallReceiver.OmitsFirstClip(CallResolution resolved, Symbol overload, string firstArgument,
-        DocumentBindings bindings, IReadOnlyList<Symbol> catalog, CancellationToken token)
+    // Keeps matching local overloads ahead of a native or autoload function with the same name.
+    private IEnumerable<Symbol> VisibleFunctions(string name, DocumentBindings bindings, IReadOnlyList<Symbol> catalog)
+    {
+        var shadowed = false;
+        foreach (var symbol in bindings.BufferSymbols)
+        {
+            if (symbol.Kind == SymbolKind.Function && symbol.Name.Equals(name, Comparison))
+            {
+                shadowed = true;
+                yield return symbol;
+            }
+        }
+
+        if (!shadowed)
+        {
+            foreach (var symbol in catalog)
+            {
+                if (symbol.Kind == SymbolKind.Function && symbol.Name.Equals(name, Comparison))
+                {
+                    yield return symbol;
+                }
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public bool OmitsFirstClip(CallResolution resolved, Symbol overload, string firstArgument,
+        DocumentBindings bindings, CancellationToken token)
     {
         if (resolved.ImplicitReceiver)
         {
             return true;
         }
 
-        return AviSynthTypes.TakesClip(overload) && !SuppliesClip(firstArgument, bindings, catalog, token);
+        return AviSynthTypes.TakesClip(overload) && !SuppliesClip(firstArgument, bindings, token);
     }
 
-    private static bool SuppliesClip(string argument, DocumentBindings bindings, IReadOnlyList<Symbol> catalog,
-        CancellationToken token)
+    // Checks whether a positional argument already supplies the clip.
+    private static bool SuppliesClip(string argument, DocumentBindings bindings, CancellationToken token)
     {
-        if (!argument.HasText() || ParameterNames.TopLevelKeywordEquals(argument) > 0)
+        if (!argument.HasText() || ExpressionParts.AssignmentEquals(argument, 0, argument.Length, stringEscapes: false) > 0)
         {
             return false;
         }
 
-        var type = AviSynthBinder.Infer(argument, bindings.Names, catalog, token);
+        var type = AviSynthBinder.Infer(argument, ValueVisibility(bindings), token);
         return type == AviSynthTypes.Clip || type.IsUnknown;
     }
 
-    private static void AddOverload(List<Symbol> matches, Symbol symbol)
+    // Reuses the caret's scope lookup or reads names directly from a module-level binding.
+    private static BindingVisibility ValueVisibility(DocumentBindings bindings) =>
+        bindings.Visibility ?? new(bindings.Names, []);
+
+    private class OverloadComparer : IEqualityComparer<Symbol>
     {
-        foreach (var existing in matches)
+        public static OverloadComparer Instance { get; } = new();
+
+        public bool Equals(Symbol? left, Symbol? right) =>
+            ReferenceEquals(left, right) ||
+            left != null && right != null && left.ImplicitLast == right.ImplicitLast &&
+            StringComparer.OrdinalIgnoreCase.Equals(left.Name, right.Name) &&
+            (ReferenceEquals(left.Parameters, right.Parameters) ||
+                left.Parameters != null && right.Parameters != null &&
+                left.Parameters.SequenceEqual(right.Parameters, StringComparer.OrdinalIgnoreCase));
+
+        public int GetHashCode(Symbol symbol)
         {
-            if (SameOverload(existing, symbol))
+            var hash = new HashCode();
+            hash.Add(symbol.Name, StringComparer.OrdinalIgnoreCase);
+            hash.Add(symbol.ImplicitLast);
+            hash.Add(symbol.Parameters?.Length ?? -1);
+            if (symbol.Parameters != null)
             {
-                return;
+                foreach (var parameter in symbol.Parameters)
+                {
+                    hash.Add(parameter, StringComparer.OrdinalIgnoreCase);
+                }
             }
+
+            return hash.ToHashCode();
         }
-
-        matches.Add(symbol);
-    }
-
-    private static bool SameOverload(Symbol left, Symbol right)
-    {
-        if (left.ImplicitLast != right.ImplicitLast)
-        {
-            return false;
-        }
-
-        var a = left.Parameters;
-        var b = right.Parameters;
-        if (ReferenceEquals(a, b))
-        {
-            return true;
-        }
-
-        if (a == null || b == null || a.Length != b.Length)
-        {
-            return false;
-        }
-
-        for (var i = 0; i < a.Length; i++)
-        {
-            if (!a[i].Equals(b[i], StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-        }
-
-        return true;
     }
 
     /// <inheritdoc />
-    public HoverInfo? Hover(string code, CaretPath path, DocumentBindings bindings, IReadOnlyList<Symbol> catalog) =>
-        HoverCore(code, path, bindings, catalog, null);
-
-    HoverInfo? IContextHover.Hover(string code, CaretPath path, DocumentBindings bindings,
-        IReadOnlyList<Symbol> catalog, HoverContext? context) =>
-        HoverCore(code, path, bindings, catalog, context);
-
-    private HoverInfo? HoverCore(string code, CaretPath path, DocumentBindings bindings, IReadOnlyList<Symbol> catalog,
-        HoverContext? context)
+    public HoverInfo? Hover(string code, CaretPath path, DocumentBindings bindings, IReadOnlyList<Symbol> catalog,
+        CallWalk call)
     {
         if (path.Start >= path.End || path.End > code.Length)
         {
@@ -343,28 +298,17 @@ public sealed class AviSynthLanguage : ILanguage, IPreparedLanguage, IRefreshabl
             return null;
         }
 
-        if (NamedArgumentHover.TryGet(code, path, name, this, Comparison, out var parameter, context))
+        if (NamedArgumentHover.TryGet(code, path, name, out var parameter, call))
         {
-            if (parameter == null)
-            {
-                return null;
-            }
-
-            var type = ParameterNames.AviSynthType(parameter);
-            if (!type.HasValue() || type.Equals(name, StringComparison.OrdinalIgnoreCase))
-            {
-                return null;
-            }
-
-            return new(type, path.Start, path.End - path.Start);
+            return parameter == null ? null : TypeHover(name, path, ParameterNames.AviSynthType(parameter));
         }
 
-        if (path.Segments.Count > 0 && !ReceiverTakesMembers(path.Segments, bindings, catalog))
+        if (path.Segments.Count > 0 && !ReceiverTakesMembers(path.Segments, bindings))
         {
             return null;
         }
 
-        if (bindings.InFunctionHeader(path.Start) && !IsFunctionName(name, path.Start, bindings))
+        if (bindings.InFunctionHeader(path.Start) && !bindings.IsFunctionName(name, path.Start, Comparison))
         {
             return null;
         }
@@ -375,56 +319,27 @@ public sealed class AviSynthLanguage : ILanguage, IPreparedLanguage, IRefreshabl
             return TypeHover(name, path, local.Id);
         }
 
-        foreach (var symbol in bindings.BufferSymbols)
+        foreach (var symbol in VisibleFunctions(name, bindings, catalog))
         {
-            if (symbol.Name.Equals(name, Comparison))
+            if (path.Segments.Count == 0 || AviSynthTypes.AcceptsClip(symbol))
             {
                 return TypeHover(name, path, symbol.Tip);
             }
         }
 
-        foreach (var symbol in catalog)
-        {
-            if (symbol.Kind == SymbolKind.Function && symbol.Name.Equals(name, Comparison))
-            {
-                return TypeHover(name, path, symbol.Tip);
-            }
-        }
-
-        if (bindings.Names.TryGetValue(name, out var typed) && !typed.IsUnknown)
+        if (path.Segments.Count == 0 && bindings.Names.TryGetValue(name, out var typed) && !typed.IsUnknown)
         {
             return TypeHover(name, path, typed.Id);
         }
         return null;
     }
 
-    private static HoverInfo? TypeHover(string name, CaretPath path, string? type)
-    {
-        if (!type.HasValue() || type.Equals(name, StringComparison.OrdinalIgnoreCase))
-        {
-            return null;
-        }
+    private HoverInfo? TypeHover(string name, CaretPath path, string? type) =>
+        NamedArgumentHover.TypeHover(name, path, type, Comparison);
 
-        return new(type, path.Start, path.End - path.Start);
-    }
-
-    private static bool IsFunctionName(string name, int offset, DocumentBindings bindings)
-    {
-        foreach (var scope in bindings.Scopes)
-        {
-            if (offset >= scope.Start && offset < scope.HeaderEnd &&
-                scope.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private bool ReceiverTakesMembers(IReadOnlyList<PathSegment> receiver, DocumentBindings bindings,
-        IReadOnlyList<Symbol> catalog) =>
-        TypeOf(receiver, bindings, catalog) == AviSynthTypes.Clip;
+    // Checks the type of a nonempty receiver path.
+    private static bool ReceiverTakesMembers(IReadOnlyList<PathSegment> receiver, DocumentBindings bindings) =>
+        AviSynthTypeWalker.TypeOf(receiver, ValueVisibility(bindings)) == AviSynthTypes.Clip;
 
     private static IReadOnlyList<PathSegment> Prefix(IReadOnlyList<PathSegment> callee)
     {

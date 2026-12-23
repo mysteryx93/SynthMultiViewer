@@ -3,7 +3,7 @@ using System.Text;
 
 namespace HanumanInstitute.AviSynthApi;
 
-internal sealed class AvsNative : IDisposable
+internal class AvsNative : IDisposable
 {
     private const int InterfaceVersion = 6;
     private readonly IntPtr _library;

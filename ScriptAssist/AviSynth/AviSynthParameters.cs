@@ -3,7 +3,7 @@ namespace HanumanInstitute.ScriptAssist.AviSynth;
 /// <summary>
 /// Decodes AviSynth <c>$Plugin!Name!Param$</c> type letters.
 /// </summary>
-public static class AviSynthParameters
+internal static class AviSynthParameters
 {
     /// <summary>
     /// Decodes native parameter types and optional names; unsupported formats remain unknown.

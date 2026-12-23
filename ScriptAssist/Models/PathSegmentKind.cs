@@ -3,7 +3,7 @@ namespace HanumanInstitute.ScriptAssist;
 /// <summary>
 /// How a path segment was written in the buffer.
 /// </summary>
-public enum PathSegmentKind
+internal enum PathSegmentKind
 {
     /// <summary>
     /// A dotted name.

@@ -6,7 +6,7 @@ namespace HanumanInstitute.SynthMultiViewer.Tests;
 /// <summary>
 /// Drives headless windows and viewer setup for interaction tests.
 /// </summary>
-internal sealed class UiTestDriver
+internal class UiTestDriver
 {
     /// <summary>
     /// Shows a headless window until the returned scope is disposed.
@@ -25,6 +25,21 @@ internal sealed class UiTestDriver
     {
         window.KeyPress(key, modifiers, PhysicalKey.None, null);
         window.KeyRelease(key, modifiers, PhysicalKey.None, null);
+    }
+
+    /// <summary>
+    /// Runs the dispatcher until a state is reached, and fails when it never is.
+    /// </summary>
+    public async Task WaitForAsync(Func<bool> reached)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        Dispatcher.UIThread.RunJobs();
+        while (!reached())
+        {
+            await Task.Delay(5, timeout.Token);
+            Dispatcher.UIThread.RunJobs();
+        }
     }
 
     /// <summary>

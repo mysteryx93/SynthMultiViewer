@@ -1,3 +1,4 @@
+using HanumanInstitute.ScriptAssist.AviSynth;
 using System.Diagnostics.CodeAnalysis;
 using HanumanInstitute.ScriptAssist.VapourSynth;
 using Xunit;
@@ -33,42 +34,36 @@ public class LanguageServiceTests
     }
 
     [Fact]
-    public async Task Invalidate_StaleInFlightSnapshot_DoesNotPublish()
+    public async Task Invalidate_ReadStillInFlight_DoesNotCacheStaleFile()
     {
         const string text = "import helper as h\nh.";
-        var started = new ManualResetEventSlim(false);
-        var proceed = new ManualResetEventSlim(false);
-        var current = "def Old():\n    return 1\n";
-        var service = new LanguageService(new VapourSynthLanguage(Includes(Read)), Catalog());
-        var native = Array.Empty<Symbol>();
-        var first = Task.Run(() => service.Analyze(text, text.Length, native));
-        Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
-        current = "def New():\n    return 1\n";
+        using var started = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var current = "def Old(): pass\n";
+        var service = VsService(Includes(Read));
+        var stale = service.GetAsync(text, text.Length, CancellationToken.None);
+        try
+        {
+            Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+            current = "def New(): pass\n";
+            service.Invalidate();
+        }
+        finally
+        {
+            release.Set();
+        }
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stale.WaitAsync(TimeSpan.FromSeconds(5)));
         IncludeFile? Read(string specifier, string? _)
         {
-            if (specifier != "helper")
-            {
-                return null;
-            }
             var file = new IncludeFile("/plugins/helper.py", current);
             started.Set();
-            proceed.Wait();
+            release.Wait(TimeSpan.FromSeconds(10));
             return file;
         }
 
-        service.Invalidate();
-        proceed.Set();
-        try
-        {
-            await first;
-        }
-        catch (OperationCanceledException)
-        {
-        }
+        var reply = await service.GetAsync(text, text.Length, CancellationToken.None);
 
-        var next = service.Analyze(text, text.Length, native);
-        Assert.Contains(next.Items, x => x.InsertionText == "New");
-        Assert.DoesNotContain(next.Items, x => x.InsertionText == "Old");
+        Assert.Equal("New", Assert.Single(reply.Items).InsertionText);
     }
 
     [Fact]
@@ -145,8 +140,8 @@ public class LanguageServiceTests
         var catalog = Enumerable.Range(0, 40)
             .Select(i => new Symbol("core.ns.F" + i, ["clip:vnode"], ReturnType: "clip:vnode;"))
             .ToArray();
-        var language = new CountingLanguage(new VapourSynthLanguage());
-        var service = new LanguageService(language, new CatalogCache(Symbols(catalog)));
+        var language = new FakeLanguage(new VapourSynthLanguage());
+        var service = new LanguageService(language, Catalog(catalog));
         Assert.NotNull(service.Analyze(a, a.Length, catalog).Insight);
         Assert.NotNull(service.Analyze(b, b.Length, catalog).Insight);
         var binds = language.Binds;
@@ -161,89 +156,59 @@ public class LanguageServiceTests
     }
 
     [Fact]
-    public async Task GetAsync_ParallelBinds_SurvivesIncludeCache()
+    public async Task GetAsync_ParallelDocuments_ShareIncludeCache()
     {
-        const string helper = "def Filter(clip):\n    return clip\n";
+        const int count = 8;
         const string text = "from helper import Filter\nFilter(";
+        using var together = new Barrier(count);
         var service = VsService(Includes(Read));
-        var tasks = Enumerable.Range(0, 24)
-            .Select(_ => Task.Run(() => service.Analyze(text, text.Length, Vs)));
-        IncludeFile? Read(string specifier, string? _) => specifier == "helper"
-            ? new IncludeFile("/plugins/helper.py", helper)
-            : null;
-
-        var results = await Task.WhenAll(tasks);
-
-        Assert.All(results, reply =>
+        IncludeFile? Read(string specifier, string? _)
         {
-            Assert.NotNull(reply.Insight);
-            Assert.Equal("Filter", reply.Insight.Overloads[0].Name);
-        });
+            // Every document has to reach the cold cache before any of them can fill it.
+            Assert.True(together.SignalAndWait(TimeSpan.FromSeconds(10)));
+            return specifier == "helper" ? new("/plugins/helper.py", "def Filter(clip):\n    return clip\n") : null;
+        }
+
+        var requests = Enumerable.Range(0, count).Select(i => Task.Factory.StartNew(
+            () => service.Analyze(text, text.Length, Vs, documentPath: $"/scripts/{i}.vpy"),
+            CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default));
+        var results = await Task.WhenAll(requests).WaitAsync(TimeSpan.FromSeconds(20));
+
+        Assert.All(results, reply => Assert.Equal("Filter", reply.Insight?.Overloads[0].Name));
     }
 
     [Fact]
     public async Task GetAsync_ParallelSameSnapshot_BindsOnce()
     {
         const string text = "core.std.BlankClip(";
-        var started = new ManualResetEventSlim(false);
-        var proceed = new ManualResetEventSlim(false);
+        using var started = new ManualResetEventSlim(false);
+        using var proceed = new ManualResetEventSlim(false);
         var catalog = new[] { new Symbol("core.std.BlankClip", ["clip:vnode"], ReturnType: "clip:vnode;") };
-        var language = new CountingLanguage(new VapourSynthLanguage(), started, proceed);
-        var service = new LanguageService(language, new CatalogCache(Symbols(catalog)));
-        var first = Task.Run(() => service.Analyze(text, text.Length, catalog));
+        var language = new FakeLanguage(new VapourSynthLanguage(), started, proceed);
+        var service = new LanguageService(language, Catalog(catalog));
+        var first = service.GetAsync(text, text.Length, CancellationToken.None);
         Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
-        var second = Task.Run(() => service.Analyze(text, text.Length, catalog));
-        var duplicated = SpinWait.SpinUntil(() => Volatile.Read(ref language.Binds) > 1, 250);
+        var second = service.GetAsync(text, text.Length, CancellationToken.None);
 
         proceed.Set();
-        var results = await Task.WhenAll(first, second);
+        var results = await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(5));
 
-        Assert.False(duplicated);
         Assert.Equal(1, language.Binds);
         Assert.All(results, reply => Assert.NotNull(reply.Insight));
     }
 
     [Fact]
-    public async Task GetAsync_CancelledFirstCaller_DoesNotWaitForBuild()
+    public async Task GetAsync_CancelledEditorWaiter_BrowseStillCompletes()
     {
         const string text = "import helper as h\nh.";
-        var started = new ManualResetEventSlim(false);
-        var proceed = new ManualResetEventSlim(false);
-        var service = new LanguageService(new VapourSynthLanguage(Includes(Read)), Catalog());
-        var native = Array.Empty<Symbol>();
-        using var cts = new CancellationTokenSource();
-        var first = Task.Run(() => service.Analyze(text, text.Length, native, cts.Token));
-        Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
-        cts.Cancel();
-        IncludeFile? Read(string specifier, string? _)
-        {
-            if (specifier != "helper")
-            {
-                return null;
-            }
-
-            started.Set();
-            proceed.Wait();
-            return new IncludeFile("/plugins/helper.py", "def Old():\n    return 1\n");
-        }
-
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
-        proceed.Set();
-    }
-
-    [Fact]
-    public async Task Invalidate_OverlappingRequest_DoesNotReuseInflightSnapshot()
-    {
-        const string text = "import helper as h\nh.";
-        var started = new ManualResetEventSlim(false);
-        var proceed = new ManualResetEventSlim(false);
-        var current = "def Old():\n    return 1\n";
+        using var started = new ManualResetEventSlim(false);
+        using var proceed = new ManualResetEventSlim(false);
         var reads = 0;
         var service = new LanguageService(new VapourSynthLanguage(Includes(Read)), Catalog());
-        var native = Array.Empty<Symbol>();
-        var first = Task.Run(() => service.Analyze(text, text.Length, native));
+        using var cts = new CancellationTokenSource();
+        var first = service.GetAsync(text, text.Length, cts.Token);
         Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
-        current = "def New():\n    return 1\n";
+        var browse = service.BrowseAsync(text, CancellationToken.None);
         IncludeFile? Read(string specifier, string? _)
         {
             if (specifier != "helper")
@@ -253,45 +218,174 @@ public class LanguageServiceTests
 
             Interlocked.Increment(ref reads);
             started.Set();
-            proceed.Wait();
-            return new IncludeFile("/plugins/helper.py", current);
+            Assert.True(proceed.Wait(TimeSpan.FromSeconds(10)));
+            return new IncludeFile("/plugins/helper.py", "def Old():\n    return 1\n");
         }
 
-        service.Invalidate();
-        var second = Task.Run(() => service.Analyze(text, text.Length, native));
-        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref reads) >= 2, 2000));
-        proceed.Set();
-        var later = await second;
+        cts.Cancel();
         try
         {
-            await first;
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(TimeSpan.FromSeconds(5)));
         }
-        catch (OperationCanceledException)
+        finally
         {
+            proceed.Set();
         }
 
-        Assert.Contains(later.Items, x => x.InsertionText == "New");
-        Assert.DoesNotContain(later.Items, x => x.InsertionText == "Old");
+        var groups = await browse.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, reads);
+        Assert.Contains(groups.SelectMany(group => group.Functions), row => row.Name == "Old");
     }
 
     [Fact]
-    public void GetAsync_NinthDocument_EvictsOldestSnapshot()
+    public async Task Invalidate_OverlappingRequest_LateReadDoesNotReplaceResult()
     {
-        var catalog = new[] { new Symbol("core.std.BlankClip", ["clip:vnode"], ReturnType: "clip:vnode;") };
-        var language = new CountingLanguage(new VapourSynthLanguage());
-        var service = new LanguageService(language, new CatalogCache(Symbols(catalog)));
-        for (var i = 0; i < 9; i++)
+        const string text = "import helper as h\nh.";
+        using var started = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var reads = 0;
+        var service = VsService(Includes(Read));
+        var stale = service.GetAsync(text, text.Length, CancellationToken.None);
+        try
         {
-            var text = "clip" + i + " = core.std.BlankClip()\nclip" + i + ".";
-            service.Analyze(text, text.Length, catalog, documentPath: "/doc" + i + ".vpy");
+            Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+            service.Invalidate();
+            var current = await service.GetAsync(text, text.Length, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+            release.Set();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stale.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            // A different text binds again and so reads whatever the late include left in the cache.
+            var later = await service.GetAsync(text + " ", text.Length, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal("New", Assert.Single(current.Items).InsertionText);
+            Assert.Equal("New", Assert.Single(later.Items).InsertionText);
         }
-        const string first = "clip0 = core.std.BlankClip()\nclip0.";
-        var binds = language.Binds;
+        finally
+        {
+            release.Set();
+        }
 
-        service.Analyze(first, first.Length, catalog, documentPath: "/doc0.vpy");
+        IncludeFile? Read(string specifier, string? _)
+        {
+            if (Interlocked.Increment(ref reads) > 1)
+            {
+                return new("/plugins/helper.py", "def New(): pass\n");
+            }
 
-        Assert.Equal(9, binds);
-        Assert.Equal(10, language.Binds);
+            started.Set();
+            release.Wait(TimeSpan.FromSeconds(10));
+            return new("/plugins/helper.py", "def Old(): pass\n");
+        }
+    }
+
+    [Fact]
+    public async Task GetAsync_FailedBrowseBuild_Retries()
+    {
+        const string text = "import helper as h\nh.";
+        var reads = 0;
+        var service = VsService(Includes(Read));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.BrowseAsync(text, CancellationToken.None));
+        IncludeFile? Read(string specifier, string? _) => ++reads == 1
+            ? throw new InvalidOperationException("Transient include failure")
+            : new IncludeFile("/plugins/helper.py", "def Ready():\n    pass\n");
+
+        var reply = await service.GetAsync(text, text.Length, CancellationToken.None);
+
+        Assert.Equal(2, reads);
+        Assert.Contains(reply.Items, item => item.InsertionText == "Ready");
+    }
+
+    [Fact]
+    public async Task GetAsync_AbandonedBuild_RetriesBeforeOldReadReturns()
+    {
+        const string text = "import helper as h\nh.";
+        using var started = new ManualResetEventSlim(false);
+        using var proceed = new ManualResetEventSlim(false);
+        using var cts = new CancellationTokenSource();
+        var reads = 0;
+        var service = VsService(Includes(Read));
+        var first = service.GetAsync(text, text.Length, cts.Token);
+        try
+        {
+            Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            var reply = await service.GetAsync(text, text.Length, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Contains(reply.Items, item => item.InsertionText == "New");
+        }
+        finally
+        {
+            proceed.Set();
+        }
+
+        IncludeFile? Read(string specifier, string? fromPath)
+        {
+            if (specifier != "helper")
+            {
+                return null;
+            }
+
+            if (Interlocked.Increment(ref reads) == 1)
+            {
+                started.Set();
+                proceed.Wait(TimeSpan.FromSeconds(10));
+                return new("/plugins/helper.py", "def Old(): pass\n");
+            }
+
+            return new("/plugins/helper.py", "def New(): pass\n");
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task GetAsync_DeferredIncludeReads_RetriesUnchangedText(bool python)
+    {
+        var includes = Includes(Read);
+        ILanguage language = python ? new VapourSynthLanguage(includes) : new AviSynthLanguage(includes);
+        var budget = python ? IncludeCache<VapourSynthModuleParse>.ImportWorkLimit :
+            IncludeCache<AviSynthInclude>.ImportWorkLimit;
+        var imports = Enumerable.Range(0, budget).Select(i => python ? $"import prefix{i}" : $"Import(\"prefix{i}\")");
+        var text = string.Join('\n', imports) + (python ? "\nimport target\ntarget.Tail(" : "\nImport(\"target\")\nTail(");
+        var service = new LanguageService(language, Catalog());
+        var cold = await service.GetAsync(text, text.Length, CancellationToken.None);
+        IncludeFile? Read(string specifier, string? path)
+        {
+            var suffix = python ? ".py" : ".avsi";
+            var source = specifier != "target" ? "" :
+                python ? "def Tail(strength: int): pass" : "function Tail(int strength) { strength }";
+            return new("/plugins/" + specifier + suffix, source);
+        }
+
+        var warm = await service.GetAsync(text, text.Length, CancellationToken.None);
+
+        Assert.Null(cold.Insight);
+        Assert.Equal("Tail", warm.Insight?.Overloads[0].DisplayName);
+    }
+
+    [Fact]
+    public void GetAsync_FullCache_EvictsLeastRecentlyUsedSnapshot()
+    {
+        const string text = "core.std.";
+        var language = new FakeLanguage(new VapourSynthLanguage());
+        var service = new LanguageService(language, Catalog());
+        for (var i = 0; i < LanguageService.SnapshotLimit; i++)
+        {
+            Open(i);
+        }
+        Open(0);
+        Open(LanguageService.SnapshotLimit);
+        var full = language.Binds;
+        void Open(int document) => service.Analyze(text, text.Length, Vs, documentPath: $"/doc{document}.vpy");
+
+        Open(0);
+        var recent = language.Binds;
+        Open(1);
+
+        Assert.Equal(full, recent);
+        Assert.Equal(full + 1, language.Binds);
     }
 
     [Fact]
@@ -299,10 +393,7 @@ public class LanguageServiceTests
     {
         const string helper = "def Filter(clip):\n    return clip\n";
         const string text = "from helper import Filter\nFilter(";
-        var language = new VapourSynthLanguage(Includes(Read));
-        IncludeFile? Read(string specifier, string? _) => specifier == "helper"
-            ? new IncludeFile("/plugins/helper.py", helper)
-            : null;
+        var language = new VapourSynthLanguage(Includes("helper", helper));
         var bindings = language.Bind(text, Vs, CancellationToken.None, "/script.vpy");
 
         var first = bindings.RetainedBytes();
@@ -313,25 +404,85 @@ public class LanguageServiceTests
     }
 
     [Fact]
-    public void Bind_ScopeViews_IncreaseRetainedBytes()
+    public void RetainedBytes_MaterializedView_CountsItsNamesAndSymbols()
     {
-        var names = string.Concat(Enumerable.Range(0, 200).Select(i => "g" + i + " = 1\n"));
-        var text = names + "def a():\n    x = 1\n\ndef b():\n    y = 1\n\ndef c():\n    z = 1\n\ndef d():\n    w = 1\n";
+        var text = string.Concat(Enumerable.Range(0, 200).Select(i => $"name{i} = 1\ndef function{i}(): pass\n")) +
+            "def f():\n    x = 1\n";
         var bindings = new VapourSynthLanguage().Bind(text, [], CancellationToken.None);
-        var before = bindings.RetainedBytes();
+        var view = bindings.At(text.IndexOf("x =", StringComparison.Ordinal));
+        var empty = bindings.RetainedBytes();
 
-        _ = bindings.At(text.IndexOf("x =", StringComparison.Ordinal));
-        _ = bindings.At(text.IndexOf("y =", StringComparison.Ordinal));
-        _ = bindings.At(text.IndexOf("z =", StringComparison.Ordinal));
-        _ = bindings.At(text.IndexOf("w =", StringComparison.Ordinal));
+        var names = view.Names.Count;
+        var withNames = bindings.RetainedBytes();
+        var symbols = view.BufferSymbols.Count;
+        var withSymbols = bindings.RetainedBytes();
 
-        Assert.True(bindings.RetainedBytes() > before);
+        Assert.True(withNames - empty > names * sizeof(char));
+        Assert.True(withSymbols - withNames > symbols * sizeof(char));
+    }
+
+    [Fact]
+    public void RetainedBytes_LargerImportedModule_CountsItsContents()
+    {
+        const string text = "import helper as h\n";
+        const string small = "def f(): pass\n";
+        var functions = string.Concat(Enumerable.Range(0, 200).Select(i => $"def function{i}(argument): pass\n"));
+
+        var one = new VapourSynthLanguage(Includes("helper", small)).Bind(text, [], CancellationToken.None).RetainedBytes();
+        var many = new VapourSynthLanguage(Includes("helper", functions)).Bind(text, [], CancellationToken.None).RetainedBytes();
+
+        Assert.True(many - one > functions.Length);
+    }
+
+    [Fact]
+    public void RetainedBytes_RepeatedAssignment_CountsEachWrite()
+    {
+        const string assignment = "x = 1\n";
+        const int count = 200;
+
+        var once = new VapourSynthLanguage().Bind(assignment, [], CancellationToken.None).RetainedBytes();
+        var repeated = new VapourSynthLanguage().Bind(string.Concat(Enumerable.Repeat(assignment, count)), [],
+            CancellationToken.None).RetainedBytes();
+
+        Assert.True(repeated - once > count * sizeof(int));
+    }
+
+    [Fact]
+    public void Bind_WithoutSnapshot_LeavesDocumentIncludesPinned()
+    {
+        const string path = "/a.avs";
+        const string text = "Import(\"kept.avsi\")\n";
+        var reads = 0;
+        var language = new AviSynthLanguage(Includes(Read));
+        var service = new LanguageService(language, Catalog());
+        service.Analyze(text, 0, [], documentPath: path);
+        language.Bind("Version()", [], CancellationToken.None, path);
+        for (var document = 0; document < 3; document++)
+        {
+            // Unrelated lookups push out everything that no document pins.
+            var other = string.Concat(Enumerable.Range(0, 200).Select(i => $"Import(\"missing{document}_{i}.avsi\")\n"));
+            service.Analyze(other, 0, [], documentPath: $"/other{document}.avs");
+        }
+        IncludeFile? Read(string specifier, string? _)
+        {
+            if (specifier != "kept.avsi")
+            {
+                return null;
+            }
+
+            reads++;
+            return new("/kept.avsi", "function Kept(clip c) { c }");
+        }
+
+        service.Analyze(text + "Kept()", 0, [], documentPath: path);
+
+        Assert.Equal(1, reads);
     }
 
     [Fact]
     public void GetAsync_CachedSnapshot_AnalyzesOffCaller()
     {
-        var language = new CountingLanguage(new VapourSynthLanguage());
+        var language = new FakeLanguage(new VapourSynthLanguage());
         var service = new LanguageService(language, Catalog(Vs.ToArray()));
         const string text = "core.std.Blank";
         Thread? caller = null;
@@ -352,8 +503,9 @@ public class LanguageServiceTests
         });
 
         worker.Start();
-        worker.Join();
+        var finished = worker.Join(TimeSpan.FromSeconds(10));
 
+        Assert.True(finished);
         Assert.Null(error);
         Assert.NotNull(language.LastMembersThread);
         Assert.NotSame(caller, language.LastMembersThread);

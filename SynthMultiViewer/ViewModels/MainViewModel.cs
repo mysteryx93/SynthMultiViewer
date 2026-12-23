@@ -444,7 +444,24 @@ public partial class MainViewModel : WorkspaceViewModel, IViewLoaded, IViewClose
     {
         var benchmark = _dialogService.CreateViewModel<BenchmarkViewModel>();
         benchmark.Bind(SelectedItem);
-        await _dialogService.ShowDialogAsync(this, benchmark);
+        // Playback would compete with the measured script.
+        var playing = SelectedItem is IViewerViewModel { IsPlaying: true } viewer ? viewer : null;
+        if (playing != null)
+        {
+            playing.IsPlaying = false;
+        }
+
+        try
+        {
+            await _dialogService.ShowDialogAsync(this, benchmark);
+        }
+        finally
+        {
+            if (playing != null)
+            {
+                playing.IsPlaying = true;
+            }
+        }
     }
 
     private void NewImpl() => AddEditor(_defaultScripts.VapourSynth, ScriptKind.VapourSynth);

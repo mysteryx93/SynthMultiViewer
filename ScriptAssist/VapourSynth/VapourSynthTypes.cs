@@ -1,9 +1,11 @@
+using System.Runtime.CompilerServices;
+
 namespace HanumanInstitute.ScriptAssist.VapourSynth;
 
 /// <summary>
 /// Type identifiers used by the VapourSynth profile.
 /// </summary>
-public static class VapourSynthTypes
+internal static class VapourSynthTypes
 {
     /// <summary>The vapoursynth module.</summary>
     public static TypeRef Module { get; } = new("vs");
@@ -106,7 +108,7 @@ public static class VapourSynthTypes
         var colon = part.IndexOf(':');
         var type = colon < 0 ? part : part[(colon + 1)..];
         type = type.Replace("[]", "", StringComparison.Ordinal).Replace(":opt", "", StringComparison.Ordinal)
-            .Replace(":empty", "", StringComparison.Ordinal);
+            .Replace(":empty", "", StringComparison.Ordinal).Replace(":all", "", StringComparison.Ordinal);
         return type switch
         {
             "vnode" or "VideoNode" => VideoNode,
@@ -198,7 +200,7 @@ public static class VapourSynthTypes
             return "module " + script;
         }
 
-        var function = FunctionSymbol(type);
+        var function = type.Callable;
         if (function != null)
         {
             var name = function.Name;
@@ -343,8 +345,9 @@ public static class VapourSynthTypes
     internal static string DisplayParameter(string parameter)
     {
         var text = parameter.Trim();
-        var name = ParameterNames.OfPython(text);
-        var type = ParameterNames.PythonType(text);
+        var parsed = ParameterNames.ReadPython(text);
+        var name = parsed.Keyword;
+        var type = parsed.Type;
         if (!name.HasValue() || !type.HasValue())
         {
             return parameter;
@@ -356,8 +359,7 @@ public static class VapourSynthTypes
             return parameter;
         }
 
-        var eq = ParameterNames.KeywordEqualsIndex(text);
-        var tail = eq >= 0 ? text[eq..] : NativeFlags(text, type);
+        var tail = parsed.DefaultOffset >= 0 ? text[parsed.DefaultOffset..] : NativeFlags(text, type);
         return name + ":" + display + tail;
     }
 
@@ -379,8 +381,23 @@ public static class VapourSynthTypes
         return after.StartsWith(':') ? after : "";
     }
 
+    private static readonly ConditionalWeakTable<Symbol, Symbol> DisplaySymbols = new();
+
     /// <summary>Copy of <paramref name="symbol"/> with display parameter and return types.</summary>
-    internal static Symbol ForDisplay(Symbol symbol)
+    internal static Symbol ForDisplay(Symbol symbol) =>
+        DisplaySymbols.GetValue(symbol, static value => CreateDisplay(value));
+
+    /// <summary>
+    /// Displays a captured callable under the name visible to the caller.
+    /// </summary>
+    internal static Symbol DisplayAlias(Symbol callable, string alias)
+    {
+        var display = ForDisplay(callable);
+        return display.Name.Equals(alias, StringComparison.Ordinal) ? display : display with { Name = alias };
+    }
+
+    // Formats parameter and return types for display.
+    private static Symbol CreateDisplay(Symbol symbol)
     {
         string[]? mapped = null;
         if (symbol.Parameters != null)
@@ -405,78 +422,9 @@ public static class VapourSynthTypes
             ret = displayRet;
         }
 
-        if (mapped == null && ret == symbol.ReturnType)
-        {
-            return symbol;
-        }
-
-        return symbol with { Parameters = mapped ?? symbol.Parameters, ReturnType = ret };
+        return mapped == null && ret == symbol.ReturnType ? symbol :
+            symbol with { Parameters = mapped ?? symbol.Parameters, ReturnType = ret };
     }
-
-    private const char Field = '\x1e';
-    private const char Param = '\x1f';
-    private const string FunctionPrefix = "fn:";
-    private const string BoundFunctionPrefix = "fn-bound:";
-    private const string TypeNamePrefix = "tn:";
-    private const string EnumPrefix = "en:";
-
-    /// <summary>A snapshot of a resolved plugin, host, or local function not yet called.</summary>
-    internal static TypeRef Function(Symbol symbol, bool bound = false)
-    {
-        var prefix = bound ? BoundFunctionPrefix
-            : symbol.Kind == SymbolKind.Enum ? EnumPrefix
-            : symbol.Kind == SymbolKind.Namespace ? TypeNamePrefix
-            : FunctionPrefix;
-        var payload = string.Concat(prefix, symbol.Name, Field,
-            symbol.ReturnType ?? "");
-        if (symbol.Parameters == null)
-        {
-            return new(payload);
-        }
-
-        return new(string.Concat(payload, Field, string.Join(Param, symbol.Parameters)));
-    }
-
-    /// <summary>Gets the function snapshot stored by <see cref="Function"/>.</summary>
-    internal static Symbol? FunctionSymbol(TypeRef type)
-    {
-        var id = type.Id;
-        var prefix = id.StartsWith(BoundFunctionPrefix, StringComparison.Ordinal) ? BoundFunctionPrefix
-            : id.StartsWith(EnumPrefix, StringComparison.Ordinal) ? EnumPrefix
-            : id.StartsWith(TypeNamePrefix, StringComparison.Ordinal) ? TypeNamePrefix
-            : id.StartsWith(FunctionPrefix, StringComparison.Ordinal) ? FunctionPrefix : null;
-        if (prefix == null)
-        {
-            return null;
-        }
-
-        var kind = prefix == EnumPrefix ? SymbolKind.Enum
-            : prefix == TypeNamePrefix ? SymbolKind.Namespace
-            : SymbolKind.Function;
-        var payload = id[prefix.Length..];
-        var first = payload.IndexOf(Field);
-        if (first < 0)
-        {
-            return null;
-        }
-
-        var name = payload[..first];
-        var second = payload.IndexOf(Field, first + 1);
-        if (second < 0)
-        {
-            var unknownReturn = payload[(first + 1)..];
-            return new(name, null, kind, ReturnType: unknownReturn.Length == 0 ? null : unknownReturn);
-        }
-
-        var returnType = payload[(first + 1)..second];
-        var joined = payload[(second + 1)..];
-        var parameters = joined.Length == 0 ? Array.Empty<string>() : joined.Split(Param);
-        return new(name, parameters, kind, ReturnType: returnType.Length == 0 ? null : returnType);
-    }
-
-    /// <summary>Gets whether a function alias was taken from a bound plugin.</summary>
-    internal static bool IsBoundFunction(TypeRef type) =>
-        type.Id.StartsWith(BoundFunctionPrefix, StringComparison.Ordinal);
 
     /// <summary>Maps a Python annotation or last identifier to a type.</summary>
     public static TypeRef FromAnnotation(string? annotation)

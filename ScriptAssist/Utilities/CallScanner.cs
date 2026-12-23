@@ -22,6 +22,7 @@ internal static class CallScanner
             : StringComparer.Ordinal;
         joins ??= StatementScanner.Joins(code, language, token);
         var stack = new Stack<CallFrame>();
+        // Continuation flags place the start after any declaration recovery boundary.
         var from = StatementScanner.StatementStart(code, joins, caret);
         for (var i = from; i < caret; i++)
         {
@@ -31,7 +32,7 @@ internal static class CallScanner
             }
 
             var c = code[i];
-            if (ParameterNames.IsLambdaKeyword(code, i))
+            if (language.Lexer.Lambdas && ParameterNames.IsLambdaKeyword(code, i))
             {
                 i = ParameterNames.SkipLambdaHeader(code, i, caret);
                 continue;
@@ -47,21 +48,11 @@ internal static class CallScanner
             }
             else if (c == ',' && stack.Count > 0)
             {
-                stack.Peek().Comma(i + 1);
+                stack.Peek().Comma(i);
             }
             else if (c == '=' && stack.Count > 0 && ParameterNames.IsKeywordAssign(code, i))
             {
                 stack.Peek().Keyword(code, i);
-            }
-            else if (c is '\n' or '\r')
-            {
-                var last = c == '\r' && i + 1 < code.Length && code[i + 1] == '\n' ? i + 1 : i;
-                if (!StatementScanner.Continues(code, i) && StatementScanner.Recovers(code, last + 1, language))
-                {
-                    stack.Clear();
-                }
-
-                i = last;
             }
         }
 
@@ -85,29 +76,23 @@ internal static class CallScanner
             var resolved = language.ResolveCall(callee, bindings, catalog);
             if (resolved is { Overloads.Count: > 0 })
             {
-                var current = (source ?? code)[frame.ArgumentStart..caret];
-                var first = FirstArgument(code, frame.Offset, caret, source ?? code);
-                var used = CanonicalNames(frame.UsedNames, resolved, language);
-                var keyword = KeywordName(code[frame.ArgumentStart..caret]);
+                var text = source ?? code;
+                var current = text[frame.ArgumentStart..caret];
+                var first = text[(frame.Offset + 1)..(frame.FirstArgumentEnd ?? caret)].Trim();
+                var keyword = frame.CurrentKeyword;
                 var slots = new int[resolved.Overloads.Count];
-                var skips = new bool[resolved.Overloads.Count];
+                var arguments = new ArgumentMapping[slots.Length];
                 for (var i = 0; i < slots.Length; i++)
                 {
                     var overload = resolved.Overloads[i];
-                    skips[i] = language is ICallReceiver mapping
-                        ? mapping.OmitsFirstClip(resolved, overload, first, bindings, catalog, token)
-                        : resolved.ImplicitReceiver;
-                    slots[i] = ActivePhysical(resolved.Overloads, keyword, frame.Positional,
-                        skips[i], used, language, overload);
+                    var skip = language.OmitsFirstClip(resolved, overload, first, bindings, token);
+                    arguments[i] = new(ParameterSignature.For(overload, language), skip ? 1 : 0, frame.Positional,
+                        frame.UsedNames, language.Comparison, overload.Name.StartsWith("core.", StringComparison.Ordinal));
+                    slots[i] = arguments[i].ActiveSlot(keyword);
                 }
 
-                var parameter = slots.Length == 0 ? frame.Positional : slots[0];
-                return new(new(resolved.Overloads, parameter, resolved.ImplicitReceiver, nested,
-                    current, used, frame.Positional, keyword)
-                {
-                    OverloadSlots = slots,
-                    OverloadSkips = skips
-                }, unclosed);
+                return new(new(resolved.Overloads, slots, resolved.ImplicitReceiver, nested, current,
+                    keyword, arguments), unclosed);
             }
 
             if (callee[^1].Name.Length > 0)
@@ -135,176 +120,31 @@ internal static class CallScanner
         }
     }
 
-    internal static int ActivePhysical(IReadOnlyList<Symbol> overloads, string? keyword, int positional,
-        bool implicitClip, IReadOnlySet<string>? used, ILanguage language, Symbol? overload = null)
-    {
-        var skip = implicitClip ? 1 : 0;
-        if (overload != null)
-        {
-            return overload.Parameters == null
-                ? positional + skip
-                : MapOverload(overload, keyword, positional, skip, used, language);
-        }
-
-        foreach (var candidate in overloads)
-        {
-            if (candidate.Parameters == null)
-            {
-                continue;
-            }
-
-            return MapOverload(candidate, keyword, positional, skip, used, language);
-        }
-
-        return positional + skip;
-    }
-
-    private static int MapOverload(Symbol overload, string? keyword, int positional, int skip,
-        IReadOnlySet<string>? used, ILanguage language) =>
-        ParameterNames.MapActive(overload.Parameters!, keyword, positional, skip, used, language.ParameterName,
-            language.Comparison, NativeAlias(overload));
-
-    internal static bool NativeAlias(Symbol overload) =>
-        overload.Name.StartsWith("core.", StringComparison.Ordinal);
-
-    private static string FirstArgument(string code, int openParen, int caret, string source)
-    {
-        var start = openParen + 1;
-        if ((uint)start >= (uint)caret)
-        {
-            return "";
-        }
-
-        var depth = 0;
-        for (var i = start; i < caret; i++)
-        {
-            var c = code[i];
-            if (c is '(' or '[' or '{')
-            {
-                depth++;
-            }
-            else if (c is ')' or ']' or '}')
-            {
-                if (depth == 0)
-                {
-                    return Slice(source, start, i);
-                }
-
-                depth--;
-            }
-            else if (c == ',' && depth == 0)
-            {
-                return Slice(source, start, i);
-            }
-        }
-
-        return Slice(source, start, caret);
-    }
-
-    private static string Slice(string source, int start, int end)
-    {
-        if ((uint)start >= (uint)source.Length)
-        {
-            return "";
-        }
-
-        if (end > source.Length)
-        {
-            end = source.Length;
-        }
-
-        return start >= end ? "" : source[start..end].Trim();
-    }
-
-    private static string? KeywordName(string argument)
-    {
-        var eq = ParameterNames.TopLevelKeywordEquals(argument);
-        if (eq <= 0)
-        {
-            return null;
-        }
-
-        var name = argument[..eq].Trim();
-        if (name.Length == 0)
-        {
-            return null;
-        }
-
-        for (var i = 0; i < name.Length; i++)
-        {
-            if (!BufferLexer.IsIdentifier(name[i]) || i == 0 && char.IsDigit(name[i]))
-            {
-                return null;
-            }
-        }
-
-        return name;
-    }
-
-    private static IReadOnlySet<string> CanonicalNames(IReadOnlySet<string> used, CallResolution resolved,
-        ILanguage language)
-    {
-        var names = new HashSet<string>(language.Comparison == StringComparison.OrdinalIgnoreCase
-            ? StringComparer.OrdinalIgnoreCase
-            : StringComparer.Ordinal);
-        foreach (var written in used)
-        {
-            var matched = false;
-            foreach (var overload in resolved.Overloads)
-            {
-                if (overload.Parameters == null)
-                {
-                    continue;
-                }
-
-                foreach (var parameter in overload.Parameters)
-                {
-                    var name = language.ParameterName(parameter);
-                    if (name == null ||
-                        !ParameterNames.ArgumentEquals(name, written, language.Comparison, NativeAlias(overload)))
-                    {
-                        continue;
-                    }
-
-                    names.Add(name);
-                    matched = true;
-                }
-            }
-
-            if (!matched)
-            {
-                names.Add(written);
-            }
-        }
-
-        return names;
-    }
-
-    private sealed class CallFrame(char delimiter, int offset, int argumentStart, StringComparer comparer)
+    private class CallFrame(char delimiter, int offset, int argumentStart, StringComparer comparer)
     {
         public char Delimiter { get; } = delimiter;
         public int Offset { get; } = offset;
-        public int Parameter { get; private set; }
         public int ArgumentStart { get; private set; } = argumentStart;
         public int Positional { get; private set; }
         public HashSet<string> UsedNames { get; } = new(comparer);
-        private bool _keyword;
+        public int? FirstArgumentEnd { get; private set; }
+        public string? CurrentKeyword { get; private set; }
 
-        public void Comma(int nextStart)
+        public void Comma(int offset)
         {
-            if (!_keyword)
+            FirstArgumentEnd ??= offset;
+            if (CurrentKeyword == null)
             {
                 Positional++;
             }
 
-            Parameter++;
-            ArgumentStart = nextStart;
-            _keyword = false;
+            ArgumentStart = offset + 1;
+            CurrentKeyword = null;
         }
 
         public void Keyword(string code, int equals)
         {
-            if (Delimiter != '(' || _keyword)
+            if (Delimiter != '(' || CurrentKeyword != null)
             {
                 return;
             }
@@ -314,59 +154,14 @@ internal static class CallScanner
                 return;
             }
 
-            var name = code[ArgumentStart..equals].Trim();
-            if (name.Length == 0)
+            var name = code.AsSpan(ArgumentStart, equals - ArgumentStart).Trim();
+            if (!BufferLexer.IsIdentifierToken(name))
             {
                 return;
             }
 
-            for (var i = 0; i < name.Length; i++)
-            {
-                if (!BufferLexer.IsIdentifier(name[i]) || i == 0 && char.IsDigit(name[i]))
-                {
-                    return;
-                }
-            }
-
-            _keyword = true;
-            UsedNames.Add(name);
+            CurrentKeyword = name.ToString();
+            UsedNames.Add(CurrentKeyword);
         }
     }
-}
-
-/// <summary>
-/// Delimiter walk plus an optional resolved call.
-/// </summary>
-internal readonly record struct CallWalk(CallScan? Scan, char? Unclosed);
-
-/// <summary>
-/// Resolved call plus internal argument-scan context.
-/// </summary>
-internal sealed record CallScan(
-    IReadOnlyList<Symbol> Overloads,
-    int ActiveParameter,
-    bool ImplicitClip,
-    bool InNestedDelimiter,
-    string CurrentArgument,
-    IReadOnlySet<string> UsedNames,
-    int PositionalConsumed,
-    string? Keyword)
-{
-    internal int[]? OverloadSlots { get; init; }
-
-    /// <summary>
-    /// Per-overload first-clip skip; insight <see cref="ImplicitClip"/> stays the receiver flag.
-    /// </summary>
-    internal bool[]? OverloadSkips { get; init; }
-
-    /// <summary>
-    /// Gets the consumer-facing insight.
-    /// </summary>
-    public CallInsight Insight => new(Overloads, ActiveParameter, ImplicitClip)
-    {
-        Keyword = Keyword,
-        Positional = PositionalConsumed,
-        UsedNames = UsedNames,
-        OverloadSlots = OverloadSlots
-    };
 }

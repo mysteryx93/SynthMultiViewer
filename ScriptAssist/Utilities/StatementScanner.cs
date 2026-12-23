@@ -7,9 +7,9 @@ namespace HanumanInstitute.ScriptAssist;
 internal static class StatementScanner
 {
     /// <summary>
-    /// A half-open statement span in UTF-16 offsets.
+    /// A half-open statement span in UTF-16 offsets, including open delimiter state.
     /// </summary>
-    internal readonly record struct Span(int Start, int End);
+    internal readonly record struct Span(int Start, int End, bool Unclosed = false);
 
     /// <summary>
     /// Returns non-empty statements in <paramref name="code"/>. Strings and comments must already be masked.
@@ -18,10 +18,115 @@ internal static class StatementScanner
         ILanguage? language = null)
     {
         var spans = new List<Span>();
-        var start = 0;
+        Scan(code, language, token, spans, joins: null);
+        return spans;
+    }
+
+    /// <summary>
+    /// Returns non-empty statements and continuation flags from the same scan.
+    /// </summary>
+    public static IReadOnlyList<Span> ScanWithJoins(string code, CancellationToken token, ILanguage? language,
+        out bool[] joins)
+    {
+        var spans = new List<Span>();
+        joins = new bool[code.Length];
+        Scan(code, language, token, spans, joins);
+        return spans;
+    }
+
+    // Visits each logical statement and records only the requested results.
+    private static void Scan(string code, ILanguage? language, CancellationToken token, List<Span>? spans, bool[]? joins)
+    {
         var stack = new Stack<char>();
-        var i = 0;
-        while (i < code.Length)
+        var start = 0;
+        while (start < code.Length)
+        {
+            var boundary = Read(code, start, stack, recoverDeclarations: true, language, token, joins);
+            if (spans != null)
+            {
+                Add(spans, code, start, boundary);
+            }
+
+            start = boundary.Next;
+        }
+    }
+
+    /// <summary>
+    /// Reads a statement boundary without recovering from an unfinished header at a later declaration.
+    /// The caller retains the original text for prologue and physical line checks.
+    /// </summary>
+    public static Boundary ReadForInsertion(LexedBuffer buffer, int start, Stack<char> delimiters)
+    {
+        var boundary = Read(buffer.Code, start, delimiters, recoverDeclarations: false, null, default);
+        return boundary.Next == buffer.Code.Length && buffer.UnclosedString
+            ? boundary with { Unclosed = true }
+            : boundary;
+    }
+
+    /// <summary>
+    /// Gets the statement end, next scan offset, and whether a delimiter is still open.
+    /// </summary>
+    internal readonly record struct Boundary(int End, int Next, bool Unclosed = false);
+
+    /// <summary>
+    /// Advances past a quoted string or to the recovery boundary of an unfinished string.
+    /// </summary>
+    public static bool SkipStringLiteral(ReadOnlySpan<char> text, ref int i, int end,
+        bool stringEscapes = true, bool doubledQuotes = false)
+    {
+        var quote = text[i++];
+        var triple = i + 1 < end && text[i] == quote && text[i + 1] == quote;
+        if (triple)
+        {
+            i += 2;
+        }
+
+        while (i < end)
+        {
+            var c = text[i];
+            if (!triple && c is ('\n' or '\r'))
+            {
+                return false;
+            }
+
+            i++;
+            if (stringEscapes && c == '\\' && i < end)
+            {
+                if (text[i++] == '\r' && i < end && text[i] == '\n')
+                {
+                    i++;
+                }
+            }
+            else if (c == quote)
+            {
+                if (!triple)
+                {
+                    if (!doubledQuotes || i >= end || text[i] != quote)
+                    {
+                        return true;
+                    }
+
+                    i++;
+                    continue;
+                }
+
+                if (i + 1 < end && text[i] == quote && text[i + 1] == quote)
+                {
+                    i += 2;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    // Find the next top-level separator in the position-preserving masked buffer.
+    private static Boundary Read(string code, int start, Stack<char> stack, bool recoverDeclarations,
+        ILanguage? language, CancellationToken token, bool[]? joins = null)
+    {
+        stack.Clear();
+        for (var i = start; i < code.Length; i++)
         {
             if ((i & 4095) == 0)
             {
@@ -39,64 +144,36 @@ internal static class StatementScanner
             }
             else if (c == ';' && stack.Count == 0)
             {
-                Add(spans, code, start, i);
-                start = i + 1;
+                return new(i, i + 1);
             }
-            else if (c == '\n' || c == '\r')
+            else if (c is '\n' or '\r')
             {
                 var last = c == '\r' && i + 1 < code.Length && code[i + 1] == '\n' ? i + 1 : i;
-                if (!Continues(code, i))
+                if (!Continues(code, i) &&
+                    (stack.Count == 0 || recoverDeclarations && Recovers(code, last + 1, language)))
                 {
-                    if (stack.Count == 0 || Recovers(code, last + 1, language))
-                    {
-                        Add(spans, code, start, i);
-                        start = last + 1;
-                        stack.Clear();
-                    }
+                    return new(i, last + 1, stack.Count > 0);
+                }
+
+                if (joins != null)
+                {
+                    joins[i] = true;
                 }
 
                 i = last;
             }
-
-            i++;
         }
 
-        Add(spans, code, start, code.Length);
-        return spans;
+        return new(code.Length, code.Length, stack.Count > 0);
     }
 
     /// <summary>
     /// Marks newline starts that may be crossed as implicit or explicit continuations.
     /// </summary>
-    public static bool[] Joins(string code, ILanguage? language = null, CancellationToken token = default) =>
-        JoinsFrom(code, Scan(code, token, language));
-
-    /// <summary>
-    /// Continuation flags for newlines inside <paramref name="statements"/>.
-    /// </summary>
-    public static bool[] JoinsFrom(string code, IReadOnlyList<Span> statements)
+    public static bool[] Joins(string code, ILanguage? language = null, CancellationToken token = default)
     {
         var joins = new bool[code.Length];
-        for (var s = 0; s < statements.Count; s++)
-        {
-            var span = statements[s];
-            var end = span.End < code.Length ? span.End : code.Length;
-            for (var i = span.Start; i < end; i++)
-            {
-                var c = code[i];
-                if (c is not ('\n' or '\r'))
-                {
-                    continue;
-                }
-
-                joins[i] = true;
-                if (c == '\r' && i + 1 < end && code[i + 1] == '\n')
-                {
-                    i++;
-                }
-            }
-        }
-
+        Scan(code, language, token, spans: null, joins);
         return joins;
     }
 
@@ -140,7 +217,7 @@ internal static class StatementScanner
     /// Gets whether a line at <paramref name="lineStart"/> begins a language-specific declaration.
     /// Python recovers at <c>def</c>/<c>class</c> name prefixes; AviSynth at <c>function</c> name prefixes.
     /// </summary>
-    public static bool Recovers(string code, int lineStart, ILanguage? language = null)
+    private static bool Recovers(string code, int lineStart, ILanguage? language = null)
     {
         if (lineStart < 0 || lineStart >= code.Length)
         {
@@ -163,10 +240,8 @@ internal static class StatementScanner
             PythonHeaders.StartsDef(code, i, code.Length);
     }
 
-    /// <summary>
-    /// Gets whether <paramref name="newline"/> is a backslash line continuation.
-    /// </summary>
-    public static bool Continues(string code, int newline)
+    // Checks for a backslash immediately before a physical line break.
+    private static bool Continues(string code, int newline)
     {
         var i = newline;
         while (i > 0 && code[i - 1] is ' ' or '\t')
@@ -218,17 +293,13 @@ internal static class StatementScanner
             i++;
         }
 
-        if (i >= code.Length || !BufferLexer.IsIdentifier(code[i]) || char.IsDigit(code[i]))
+        var length = BufferLexer.ReadIdentifier(code.AsSpan(i));
+        if (length == 0)
         {
             return false;
         }
 
-        i++;
-        while (i < code.Length && BufferLexer.IsIdentifier(code[i]))
-        {
-            i++;
-        }
-
+        i += length;
         while (i < code.Length && code[i] is ' ' or '\t')
         {
             i++;
@@ -263,8 +334,9 @@ internal static class StatementScanner
         return after == code.Length || !BufferLexer.IsIdentifier(code[after]);
     }
 
-    private static void Add(List<Span> spans, string code, int start, int end)
+    private static void Add(List<Span> spans, string code, int start, Boundary boundary)
     {
+        var end = boundary.End;
         while (start < end && char.IsWhiteSpace(code[start]))
         {
             start++;
@@ -272,7 +344,7 @@ internal static class StatementScanner
 
         if (end > start)
         {
-            spans.Add(new(start, end));
+            spans.Add(new(start, end, boundary.Unclosed));
         }
     }
 }

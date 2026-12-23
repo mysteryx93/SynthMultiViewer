@@ -8,7 +8,7 @@ namespace HanumanInstitute.ScriptAssist.AvaloniaEdit;
 /// <summary>
 /// Owns the completion popup for one editor.
 /// </summary>
-internal sealed class CompletionPresenter(TextEditor editor, AssistTipSize? size = null)
+internal class CompletionPresenter(TextEditor editor, AssistTipSize? size = null)
 {
     private CompletionWindow? _window;
     private CompletionHint? _hint;

@@ -6,7 +6,7 @@ namespace HanumanInstitute.SynthMultiViewer.Services;
 /// <summary>
 /// Writes one tab's script to a temporary file and deletes that file when the job ends.
 /// </summary>
-public sealed class ScriptJobFile : IDisposable
+public class ScriptJobFile : IDisposable
 {
     private readonly IFileSystemService _files;
     private bool _deleted;

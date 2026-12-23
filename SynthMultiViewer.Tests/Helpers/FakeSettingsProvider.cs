@@ -4,7 +4,7 @@ namespace HanumanInstitute.SynthMultiViewer.Tests;
 /// <summary>
 /// Keeps settings in memory and records saves for tests.
 /// </summary>
-internal sealed class FakeSettingsProvider : ISettingsProvider<AppSettingsData>
+internal class FakeSettingsProvider : ISettingsProvider<AppSettingsData>
 {
     public AppSettingsData Value { get; set; } = new();
     public int SaveCount { get; private set; }

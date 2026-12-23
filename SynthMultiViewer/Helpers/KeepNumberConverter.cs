@@ -10,7 +10,7 @@ namespace HanumanInstitute.SynthMultiViewer.Helpers;
 /// <summary>
 /// Leaves the bound number unchanged when NumericUpDown is cleared.
 /// </summary>
-public sealed class KeepNumberConverter : IValueConverter
+public class KeepNumberConverter : IValueConverter
 {
     /// <summary>
     /// Gets the shared converter instance.

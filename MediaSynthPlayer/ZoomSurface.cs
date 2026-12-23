@@ -8,7 +8,7 @@ namespace HanumanInstitute.MediaSynthUI;
 /// <summary>
 /// Scaled canvas that hosts the zoomed control inside <see cref="ZoomViewer"/>.
 /// </summary>
-internal sealed class ZoomSurface
+internal class ZoomSurface
 {
     private readonly ScaleTransform _scale = new(1, 1);
     private Control? _child;

@@ -6,7 +6,7 @@ namespace HanumanInstitute.MediaSynthUI;
 /// <summary>
 /// Converts square-pixel mode to a bitmap interpolation mode.
 /// </summary>
-public sealed class SquarePixelsConverter : IValueConverter
+public class SquarePixelsConverter : IValueConverter
 {
     /// <summary>
     /// Gets the shared converter instance.

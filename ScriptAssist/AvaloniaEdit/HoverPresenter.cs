@@ -7,7 +7,7 @@ namespace HanumanInstitute.ScriptAssist.AvaloniaEdit;
 /// <summary>
 /// Shows type and signature text when the pointer rests on an identifier.
 /// </summary>
-internal sealed class HoverPresenter(TextEditor editor, AssistTipSize? size = null)
+internal class HoverPresenter(TextEditor editor, AssistTipSize? size = null)
 {
     /// <summary>
     /// Updates the tooltip from a reply, or hides it when nothing useful is known.

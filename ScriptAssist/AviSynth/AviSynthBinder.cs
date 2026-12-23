@@ -10,34 +10,26 @@ internal static class AviSynthBinder
     /// <summary>
     /// Script-level last-assignment-wins. Function parameters and inner assignments stay in their scope.
     /// </summary>
-    public static DocumentBindings Bind(string text, IReadOnlyList<Symbol> catalog, LexerOptions lexer,
+    public static DocumentBindings Bind(PreparedDocument prepared, LexerOptions lexer,
         CancellationToken token, string? documentPath = null, IIncludeSource? read = null,
-        IncludeCache? includes = null)
-    {
-        return Bind(PreparedDocument.Create(text, lexer, token), catalog, lexer, token, documentPath, read, includes);
-    }
-
-    public static DocumentBindings Bind(PreparedDocument prepared, IReadOnlyList<Symbol> catalog, LexerOptions lexer,
-        CancellationToken token, string? documentPath = null, IIncludeSource? read = null,
-        IncludeCache? includes = null)
+        IncludeCache<AviSynthInclude>? includes = null)
     {
         var joined = prepared.Masked.Code;
         var names = new Dictionary<string, TypeRef>(StringComparer.OrdinalIgnoreCase)
         {
             ["last"] = AviSynthTypes.Clip
         };
-        var spans = AviSynthFunctions.Spans(joined, prepared.Quoted.Code, token);
+        var spans = AviSynthFunctions.Spans(joined, prepared.Quoted, token);
         var buffer = new List<Symbol>(spans.Count);
         foreach (var span in spans)
         {
             buffer.Add(span.Symbol with { Offset = span.Start });
         }
 
-        AviSynthFunctions.AddImports(joined, prepared.Quoted.Code, documentPath, read, buffer,
+        var imports = AviSynthFunctions.AddImports(
+            AviSynthFunctions.ImportSpecifiers(joined, prepared.Quoted, token), documentPath, read, buffer,
             new(StringComparer.Ordinal), lexer, token, includes);
         var scopes = FunctionScopes(joined, spans);
-        Dictionary<string, TypeRef>? visible = null;
-        BindingScope? visibleScope = null;
         var n = 0;
         foreach (Match match in AviSynthPatterns.NameAssign().Matches(joined))
         {
@@ -47,23 +39,10 @@ internal static class AviSynthBinder
             }
 
             var name = match.Groups[2].Value;
-            var inner = Innermost(scopes, match.Index);
-            var lookup = Visible(names, scopes, match.Index, inner, ref visible, ref visibleScope);
-            var rhs = prepared.Quoted.Code.Substring(match.Groups[3].Index, match.Groups[3].Length).Trim();
-            var type = Infer(rhs, lookup, catalog, token);
-            if (match.Groups[1].Success || inner == null)
-            {
-                names[name] = type;
-            }
-            else
-            {
-                ((Dictionary<string, TypeRef>)inner.Names)[name] = type;
-            }
-
-            if (visible != null)
-            {
-                visible[name] = type;
-            }
+            var scope = BindingVisibility.InnermostAt(scopes, match.Index);
+            var rhs = prepared.Quoted.Substring(match.Groups[3].Index, match.Groups[3].Length).Trim();
+            var type = Infer(rhs, new BindingVisibility(names, [], scope), token);
+            Write(match.Groups[1].Success || scope == null ? names : (Dictionary<string, TypeRef>)scope.Names, name, type);
         }
 
         names.Remove("");
@@ -71,8 +50,19 @@ internal static class AviSynthBinder
         {
             Names = names,
             BufferSymbols = buffer,
-            Scopes = scopes
+            Scopes = scopes,
+            ImportReadsDeferred = imports?.ReadLimitReached == true,
+            Includes = imports
         };
+    }
+
+    // Records a value. Scripts read last as the clip they are building, so nothing else replaces it.
+    private static void Write(Dictionary<string, TypeRef> names, string name, TypeRef type)
+    {
+        if (!name.Equals("last", StringComparison.OrdinalIgnoreCase))
+        {
+            names[name] = type;
+        }
     }
 
     private static List<BindingScope> FunctionScopes(string joined, IReadOnlyList<AviSynthFunctionSpan> spans)
@@ -89,7 +79,7 @@ internal static class AviSynthBinder
 
             var hasBody = brace < joined.Length && joined[brace] == '{';
             var headerEnd = hasBody ? brace : span.ParenClose + 1;
-            var closed = hasBody ? FunctionHeaders.MatchingBrace(joined, brace) : -1;
+            var closed = hasBody ? FunctionHeaders.Matching(joined, brace) : -1;
             var end = closed >= 0
                 ? closed
                 : i + 1 < spans.Count
@@ -129,130 +119,37 @@ internal static class AviSynthBinder
                 continue;
             }
 
-            var trimmed = parameter.Trim();
-            if (name.Equals(trimmed, StringComparison.OrdinalIgnoreCase) && AviSynthTypes.IsTypeName(name))
-            {
-                continue;
-            }
-
-            var type = ParameterType(trimmed);
+            var type = ParameterType(parameter);
             if (type != null)
             {
-                names[name] = type.Value;
+                Write(names, name, type.Value);
             }
         }
     }
 
-    private static TypeRef? ParameterType(string parameter)
+    // Binds scalar parameter types that affect hover and clip completion.
+    private static TypeRef? ParameterType(string parameter) => ParameterNames.AviSynthType(parameter)?.ToLowerInvariant() switch
     {
-        var i = 0;
-        while (i < parameter.Length && (char.IsLetter(parameter[i]) || parameter[i] == '_'))
-        {
-            i++;
-        }
+        "clip" => AviSynthTypes.Clip,
+        "int" => AviSynthTypes.Int,
+        "float" => AviSynthTypes.Float,
+        "bool" => AviSynthTypes.Bool,
+        "string" => AviSynthTypes.String,
+        _ => null
+    };
 
-        if (i == 0)
-        {
-            return null;
-        }
-
-        var word = parameter[..i];
-        if (word.Equals("clip", StringComparison.OrdinalIgnoreCase))
-        {
-            return AviSynthTypes.Clip;
-        }
-
-        if (word.Equals("int", StringComparison.OrdinalIgnoreCase))
-        {
-            return AviSynthTypes.Int;
-        }
-
-        if (word.Equals("float", StringComparison.OrdinalIgnoreCase))
-        {
-            return AviSynthTypes.Float;
-        }
-
-        if (word.Equals("bool", StringComparison.OrdinalIgnoreCase))
-        {
-            return AviSynthTypes.Bool;
-        }
-
-        if (word.Equals("string", StringComparison.OrdinalIgnoreCase))
-        {
-            return AviSynthTypes.String;
-        }
-
-        return null;
-    }
-
-    private static Dictionary<string, TypeRef> Visible(Dictionary<string, TypeRef> global,
-        IReadOnlyList<BindingScope> scopes, int offset, BindingScope? inner,
-        ref Dictionary<string, TypeRef>? visible, ref BindingScope? visibleScope)
-    {
-        if (inner == null)
-        {
-            visible = null;
-            visibleScope = null;
-            return global;
-        }
-
-        if (!ReferenceEquals(visibleScope, inner) || visible == null)
-        {
-            visible = new(global, global.Comparer);
-            foreach (var scope in scopes)
-            {
-                if (offset < scope.Start || offset > scope.End)
-                {
-                    continue;
-                }
-
-                foreach (var pair in scope.Names)
-                {
-                    visible[pair.Key] = pair.Value;
-                }
-            }
-
-            visibleScope = inner;
-        }
-
-        return visible;
-    }
-
-    private static BindingScope? Innermost(IReadOnlyList<BindingScope> scopes, int offset)
-    {
-        BindingScope? inner = null;
-        foreach (var scope in scopes)
-        {
-            if (offset < scope.Start || offset > scope.End)
-            {
-                continue;
-            }
-
-            if (inner == null || scope.Start >= inner.Start)
-            {
-                inner = scope;
-            }
-        }
-
-        return inner;
-    }
-
+    private static readonly AviSynthLanguage Profile = new();
     private const int MaxInferDepth = 48;
     private const int MaxInferWork = 250_000;
 
     /// <summary>
     /// Types an AviSynth expression, including grouping, literals, and clip copies.
     /// </summary>
-    internal static TypeRef Infer(string expression, IReadOnlyDictionary<string, TypeRef> names,
-        IReadOnlyList<Symbol> catalog, CancellationToken token)
-    {
-        var table = names as Dictionary<string, TypeRef> ??
-            new Dictionary<string, TypeRef>(names, StringComparer.OrdinalIgnoreCase);
-        return InferCore(expression, table, catalog, 0, 0, token);
-    }
+    internal static TypeRef Infer(string expression, BindingVisibility names, CancellationToken token) =>
+        InferCore(expression, names, 0, 0, token);
 
-    private static TypeRef InferCore(string expression, Dictionary<string, TypeRef> names,
-        IReadOnlyList<Symbol> catalog, int depth, int work, CancellationToken token)
+    // Infers a value under the depth and expression-work limits.
+    private static TypeRef InferCore(string expression, BindingVisibility names, int depth, int work, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         work += Math.Max(1, expression.Length);
@@ -265,10 +162,10 @@ internal static class AviSynthBinder
         if (trimmed.StartsWith("Default(", StringComparison.OrdinalIgnoreCase) && trimmed.EndsWith(')'))
         {
             var inner = trimmed[8..^1];
-            var args = ParameterNames.Split(inner);
+            var args = ParameterNames.Split(inner, python: false);
             if (args.Length > 0)
             {
-                var first = InferCore(args[0], names, catalog, depth + 1, work, token);
+                var first = InferCore(args[0], names, depth + 1, work, token);
                 if (!first.IsUnknown)
                 {
                     return first;
@@ -276,7 +173,7 @@ internal static class AviSynthBinder
 
                 if (args.Length > 1)
                 {
-                    return InferCore(args[1], names, catalog, depth + 1, work, token);
+                    return InferCore(args[1], names, depth + 1, work, token);
                 }
             }
         }
@@ -288,8 +185,8 @@ internal static class AviSynthBinder
             var colon = ExpressionParts.IndexOutsideBrackets(rest, ':', stringEscapes: false);
             if (colon >= 0)
             {
-                var whenTrue = InferCore(rest[..colon].Trim(), names, catalog, depth + 1, work, token);
-                var whenFalse = InferCore(rest[(colon + 1)..].Trim(), names, catalog, depth + 1, work, token);
+                var whenTrue = InferCore(rest[..colon].Trim(), names, depth + 1, work, token);
+                var whenFalse = InferCore(rest[(colon + 1)..].Trim(), names, depth + 1, work, token);
                 if (whenTrue == AviSynthTypes.Clip || whenFalse == AviSynthTypes.Clip)
                 {
                     return AviSynthTypes.Clip;
@@ -307,7 +204,7 @@ internal static class AviSynthBinder
         var parts = ExpressionParts.SplitAddMul(trimmed, stringEscapes: false);
         if (parts.Count == 1)
         {
-            return InferPart(trimmed, names, catalog);
+            return InferPart(trimmed, names);
         }
 
         var clip = TypeRef.Unknown;
@@ -319,8 +216,7 @@ internal static class AviSynthBinder
                 continue;
             }
 
-            var next = InferPart(ExpressionParts.GroupOperand(expression, part, stringEscapes: false), names,
-                catalog);
+            var next = InferPart(ExpressionParts.GroupOperand(expression, part, stringEscapes: false), names);
             if (next == AviSynthTypes.Clip)
             {
                 clip = next;
@@ -363,7 +259,8 @@ internal static class AviSynthBinder
     private static bool IsNumber(TypeRef type) =>
         type == AviSynthTypes.Int || type == AviSynthTypes.Float;
 
-    private static TypeRef InferPart(string part, Dictionary<string, TypeRef> names, IReadOnlyList<Symbol> catalog)
+    // Resolves a literal or expression path through the active scopes.
+    private static TypeRef InferPart(string part, BindingVisibility names)
     {
         part = ExpressionParts.UnwrapParentheses(part, stringEscapes: false);
         var literal = LiteralType(part);
@@ -372,13 +269,13 @@ internal static class AviSynthBinder
             return literal;
         }
 
-        var segments = ExpressionReader.Parse(part);
+        var segments = ExpressionReader.Parse(part, Profile);
         if (segments.Count == 0)
         {
             return TypeRef.Unknown;
         }
 
-        return AviSynthTypeWalker.TypeOf(segments, new() { Names = names }, catalog);
+        return AviSynthTypeWalker.TypeOf(segments, names);
     }
 
     private static TypeRef LiteralType(string text)

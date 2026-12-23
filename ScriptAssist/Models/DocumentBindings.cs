@@ -1,26 +1,55 @@
+using System.Runtime.CompilerServices;
+
 namespace HanumanInstitute.ScriptAssist;
 
 /// <summary>
 /// Names and extra symbols collected from one buffer snapshot.
 /// </summary>
-public sealed class DocumentBindings
+internal class DocumentBindings
 {
     private const int ViewLimit = 4;
     private readonly Lock _viewsGate = new();
     private List<(int Caret, DocumentBindings View)>? _views;
-    private HashSet<string>? _functionNames;
+    private IReadOnlyDictionary<string, TypeRef>? _names;
+    private IReadOnlyList<Symbol>? _symbols;
     private long? _baseBytes;
+    private IIncludeWorkingSet? _includes;
 
     /// <summary>
     /// Gets assigned names and their inferred types.
     /// </summary>
-    public IReadOnlyDictionary<string, TypeRef> Names { get; init; } =
-        new Dictionary<string, TypeRef>(StringComparer.Ordinal);
+    public IReadOnlyDictionary<string, TypeRef> Names
+    {
+        get => _names ?? LazyInitializer.EnsureInitialized(ref _names, () =>
+            Visibility?.CollectNames() ?? new Dictionary<string, TypeRef>(StringComparer.Ordinal));
+        init => _names = value;
+    }
 
     /// <summary>
     /// Gets functions declared in the buffer.
     /// </summary>
-    public IReadOnlyList<Symbol> BufferSymbols { get; init; } = [];
+    public IReadOnlyList<Symbol> BufferSymbols
+    {
+        get => _symbols ?? LazyInitializer.EnsureInitialized(ref _symbols, () => Visibility?.CollectSymbols() ?? []);
+        init => _symbols = value;
+    }
+
+    /// <summary>
+    /// Provides point lookup without materializing a view of every visible name.
+    /// </summary>
+    internal BindingVisibility? Visibility { get; init; }
+
+    /// <summary>
+    /// Looks up a single visible value.
+    /// </summary>
+    internal bool TryName(string name, out TypeRef type) =>
+        Visibility != null ? Visibility.TryName(name, out type) : Names.TryGetValue(name, out type);
+
+    /// <summary>
+    /// Looks up a single declaration name.
+    /// </summary>
+    internal IEnumerable<Symbol> SymbolsNamed(string name) =>
+        Visibility?.SymbolsNamed(name) ?? BindingVisibility.Matching(BufferSymbols, name, StringComparer.Ordinal);
 
     /// <summary>
     /// Gets parsed functions of imported script modules, keyed by module id.
@@ -34,23 +63,33 @@ public sealed class DocumentBindings
     public IReadOnlyList<BindingScope> Scopes { get; init; } = [];
 
     /// <summary>
-    /// Gets module-level name writes in bind order. Empty when the language has no caret-relative names.
+    /// Gets module-level name writes, or null when the language has no caret-relative names.
     /// </summary>
-    internal IReadOnlyList<NameWrite> Writes { get; init; } = [];
+    internal NameHistory? History { get; init; }
+
+    /// <summary>
+    /// Gets whether the bind skipped uncached imports that a later request can retry.
+    /// </summary>
+    internal bool ImportReadsDeferred { get; init; }
+
+    /// <summary>
+    /// Sets the include files read by this bind.
+    /// </summary>
+    internal IIncludeWorkingSet? Includes { init => _includes = value; }
+
+    /// <summary>
+    /// Keeps the include files for the document. A bind that only tests an edit never calls this.
+    /// </summary>
+    internal void RetainIncludes(string? documentPath) =>
+        Interlocked.Exchange(ref _includes, null)?.Retain(documentPath);
 
     /// <summary>
     /// Returns this snapshot with names as of <paramref name="caret"/>, then scopes containing it.
     /// </summary>
     public DocumentBindings At(int caret)
     {
-        var replay = ReplayNeeded(caret);
-        if (!replay && (Scopes.Count == 0 || !Contains(caret)))
-        {
-            return this;
-        }
-
-        var inner = Innermost(caret);
-        if (!replay && inner == null)
+        var replay = History?.LastOffset > caret;
+        if (!replay && Scopes.Count == 0)
         {
             return this;
         }
@@ -77,7 +116,18 @@ public sealed class DocumentBindings
                 }
             }
 
-            var view = OverlayView(caret);
+            var active = BindingVisibility.InnermostAt(Scopes, caret);
+            if (!replay && active == null)
+            {
+                return this;
+            }
+
+            var view = new DocumentBindings
+            {
+                Visibility = new(Names, BufferSymbols, active, caret, replay ? History : null),
+                ScriptModules = ScriptModules,
+                Scopes = Scopes
+            };
             _views ??= [];
             _views.Insert(0, (caret, view));
             if (_views.Count > ViewLimit)
@@ -87,150 +137,6 @@ public sealed class DocumentBindings
 
             return view;
         }
-    }
-
-    private BindingScope? Innermost(int caret)
-    {
-        BindingScope? inner = null;
-        foreach (var scope in Scopes)
-        {
-            if (caret < scope.Start || caret > scope.End)
-            {
-                continue;
-            }
-
-            if (inner == null || scope.Start >= inner.Start)
-            {
-                inner = scope;
-            }
-        }
-
-        return inner;
-    }
-
-    private bool ReplayNeeded(int caret)
-    {
-        foreach (var write in Writes)
-        {
-            if (write.Offset > caret)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private Dictionary<string, TypeRef> Replay(int caret, IEqualityComparer<string> comparer)
-    {
-        if (Writes.Count == 0)
-        {
-            return new Dictionary<string, TypeRef>(Names, comparer);
-        }
-
-        var merged = new Dictionary<string, TypeRef>(comparer);
-        foreach (var write in Writes)
-        {
-            if (write.Offset > caret || write.Name.Length == 0)
-            {
-                continue;
-            }
-
-            if (write.Remove)
-            {
-                merged.Remove(write.Name);
-            }
-            else
-            {
-                merged[write.Name] = write.Type;
-            }
-        }
-
-        return merged;
-    }
-
-    private DocumentBindings OverlayView(int caret)
-    {
-        var comparer = Names is Dictionary<string, TypeRef> dictionary
-            ? dictionary.Comparer
-            : StringComparer.Ordinal;
-        var merged = Replay(caret, comparer);
-        if (!ShadowsFunctions(caret, comparer))
-        {
-            Overlay(caret, merged);
-            return new()
-            {
-                Names = merged,
-                BufferSymbols = BufferSymbols,
-                ScriptModules = ScriptModules,
-                Scopes = Scopes
-            };
-        }
-
-        var functions = new Dictionary<string, List<Symbol>>(comparer);
-        foreach (var symbol in BufferSymbols)
-        {
-            if (!functions.TryGetValue(symbol.Name, out var group))
-            {
-                group = [];
-                functions[symbol.Name] = group;
-            }
-
-            group.Add(symbol);
-        }
-
-        Overlay(caret, merged, functions);
-        return new()
-        {
-            Names = merged,
-            BufferSymbols = SameSymbols(functions, BufferSymbols) ? BufferSymbols : Flatten(functions),
-            ScriptModules = ScriptModules,
-            Scopes = Scopes
-        };
-    }
-
-    private bool ShadowsFunctions(int caret, IEqualityComparer<string> comparer)
-    {
-        HashSet<string>? functionNames = null;
-        foreach (var scope in Scopes)
-        {
-            if (caret < scope.Start || caret > scope.End)
-            {
-                continue;
-            }
-
-            if (scope.Symbols.Count > 0)
-            {
-                return true;
-            }
-
-            functionNames ??= FunctionNames(comparer);
-            foreach (var name in scope.Names.Keys)
-            {
-                if (functionNames.Contains(name))
-                {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-    }
-
-    private HashSet<string> FunctionNames(IEqualityComparer<string> comparer)
-    {
-        if (_functionNames != null)
-        {
-            return _functionNames;
-        }
-
-        _functionNames = new(comparer);
-        foreach (var symbol in BufferSymbols)
-        {
-            _functionNames.Add(symbol.Name);
-        }
-
-        return _functionNames;
     }
 
     /// <summary>
@@ -248,10 +154,15 @@ public sealed class DocumentBindings
 
             foreach (var (_, view) in _views)
             {
-                bytes += NamesBytes(view.Names);
-                if (!ReferenceEquals(view.BufferSymbols, BufferSymbols))
+                bytes += 64;
+                if (view._names is { } names)
                 {
-                    bytes += (long)view.BufferSymbols.Count * 32;
+                    bytes += NamesBytes(names);
+                }
+
+                if (view._symbols is { } symbols && !ReferenceEquals(symbols, BufferSymbols))
+                {
+                    bytes += (long)symbols.Count * 32;
                 }
             }
 
@@ -267,13 +178,8 @@ public sealed class DocumentBindings
         }
 
         var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
-        var bytes = NamesBytes(Names);
-        foreach (var write in Writes)
-        {
-            bytes += sizeof(int) + sizeof(bool);
-            bytes += (long)(write.Name.Length + write.Type.Id.Length) * sizeof(char);
-        }
-
+        var bytes = NamesBytes(Names, seen);
+        bytes += HistoryBytes(History, seen);
         bytes += SymbolsBytes(BufferSymbols, seen);
         foreach (var pair in ScriptModules)
         {
@@ -284,7 +190,8 @@ public sealed class DocumentBindings
         foreach (var scope in Scopes)
         {
             bytes += (long)scope.Name.Length * sizeof(char);
-            bytes += NamesBytes(scope.Names);
+            bytes += NamesBytes(scope.Names, seen);
+            bytes += HistoryBytes(scope.History, seen);
             bytes += SymbolsBytes(scope.Symbols, seen);
             foreach (var parameter in scope.Parameters)
             {
@@ -296,60 +203,49 @@ public sealed class DocumentBindings
         return bytes;
     }
 
-    private static bool SameSymbols(Dictionary<string, List<Symbol>> functions, IReadOnlyList<Symbol> original)
+    // Counts each write and any declaration it superseded.
+    private static long HistoryBytes(NameHistory? history, HashSet<object> seen)
     {
-        var count = 0;
-        foreach (var group in functions.Values)
+        var bytes = 0L;
+        foreach (var (name, writes) in history?.Writes ?? new Dictionary<string, List<NameWrite>>())
         {
-            count += group.Count;
-        }
-
-        if (count != original.Count)
-        {
-            return false;
-        }
-
-        foreach (var symbol in original)
-        {
-            if (!functions.TryGetValue(symbol.Name, out var group) || !Contains(group, symbol))
+            bytes += (long)name.Length * sizeof(char);
+            foreach (var write in writes)
             {
-                return false;
+                bytes += Unsafe.SizeOf<NameWrite>() + TypeBytes(write.Type, seen);
+                if (write.Symbol is { } symbol && seen.Add(symbol))
+                {
+                    bytes += SymbolBytes(symbol, seen);
+                }
             }
         }
 
-        return true;
+        return bytes;
     }
 
-    private static bool Contains(List<Symbol> group, Symbol symbol)
-    {
-        foreach (var item in group)
-        {
-            if (ReferenceEquals(item, symbol))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static List<Symbol> Flatten(Dictionary<string, List<Symbol>> functions)
-    {
-        var items = new List<Symbol>();
-        foreach (var group in functions.Values)
-        {
-            items.AddRange(group);
-        }
-
-        return items;
-    }
-
-    private static long NamesBytes(IReadOnlyDictionary<string, TypeRef> names)
+    // Counts names and, for the base snapshot, their captured declarations.
+    private static long NamesBytes(IReadOnlyDictionary<string, TypeRef> names, HashSet<object>? seen = null)
     {
         var bytes = 0L;
         foreach (var pair in names)
         {
-            bytes += (long)(pair.Key.Length + pair.Value.Id.Length) * sizeof(char);
+            bytes += (long)pair.Key.Length * sizeof(char) + TypeBytes(pair.Value, seen);
+        }
+
+        return bytes;
+    }
+
+    // Captured callables retain the symbol rather than encoding its signature in the type identifier.
+    private static long TypeBytes(TypeRef type, HashSet<object>? seen)
+    {
+        var bytes = (long)type.Id.Length * sizeof(char);
+        if (seen != null && type.Callable is { } symbol)
+        {
+            bytes += 24;
+            if (seen.Add(symbol))
+            {
+                bytes += SymbolBytes(symbol, seen);
+            }
         }
 
         return bytes;
@@ -362,7 +258,7 @@ public sealed class DocumentBindings
             return 0;
         }
 
-        var bytes = (long)symbols.Count * 32;
+        var bytes = (long)symbols.Count * IntPtr.Size;
         foreach (var symbol in symbols)
         {
             if (!seen.Add(symbol))
@@ -370,17 +266,18 @@ public sealed class DocumentBindings
                 continue;
             }
 
-            bytes += (long)symbol.Name.Length * sizeof(char);
-            if (symbol.ReturnType != null)
-            {
-                bytes += (long)symbol.ReturnType.Length * sizeof(char);
-            }
+            bytes += SymbolBytes(symbol, seen);
+        }
 
-            if (symbol.Parameters == null || !seen.Add(symbol.Parameters))
-            {
-                continue;
-            }
+        return bytes;
+    }
 
+    // Counts a retained declaration and signature, including declarations superseded in the final buffer.
+    private static long SymbolBytes(Symbol symbol, HashSet<object> seen)
+    {
+        var bytes = 32L + ((long)symbol.Name.Length + (symbol.ReturnType?.Length ?? 0)) * sizeof(char);
+        if (symbol.Parameters != null && seen.Add(symbol.Parameters))
+        {
             foreach (var parameter in symbol.Parameters)
             {
                 bytes += (long)parameter.Length * sizeof(char);
@@ -391,72 +288,10 @@ public sealed class DocumentBindings
     }
 
     /// <summary>
-    /// Gets whether any function scope contains <paramref name="caret"/>.
+    /// Gets whether the offset is in the header of the function called <paramref name="name"/>.
     /// </summary>
-    internal bool Contains(int caret)
-    {
-        foreach (var scope in Scopes)
-        {
-            if (caret >= scope.Start && caret <= scope.End)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /// <summary>
-    /// Overlays containing scope names onto <paramref name="names"/> in source order.
-    /// </summary>
-    internal void Overlay(int caret, Dictionary<string, TypeRef> names,
-        Dictionary<string, List<Symbol>>? functions = null) =>
-        Overlay(Scopes, caret, names, functions);
-
-    /// <summary>
-    /// Overlays containing scope names onto <paramref name="names"/> in source order.
-    /// A function symbol with parameters removes a same-named value binding.
-    /// </summary>
-    internal static void Overlay(IReadOnlyList<BindingScope> scopes, int caret, Dictionary<string, TypeRef> names,
-        Dictionary<string, List<Symbol>>? functions = null)
-    {
-        foreach (var scope in scopes)
-        {
-            if (caret < scope.Start || caret > scope.End)
-            {
-                continue;
-            }
-
-            foreach (var pair in scope.Names)
-            {
-                names[pair.Key] = pair.Value;
-                functions?.Remove(pair.Key);
-            }
-
-            if (functions == null)
-            {
-                continue;
-            }
-
-            var added = new HashSet<string>(functions.Comparer);
-            foreach (var symbol in scope.Symbols)
-            {
-                if (added.Add(symbol.Name))
-                {
-                    functions[symbol.Name] = [symbol];
-                }
-                else
-                {
-                    functions[symbol.Name].Add(symbol);
-                }
-
-                if (symbol.Parameters != null)
-                {
-                    names.Remove(symbol.Name);
-                }
-            }
-        }
-    }
+    internal bool IsFunctionName(string name, int offset, StringComparison comparison) =>
+        Scopes.Any(scope => offset >= scope.Start && offset < scope.HeaderEnd && scope.Name.Equals(name, comparison));
 
     /// <summary>
     /// Gets whether <paramref name="caret"/> is inside a function parameter list.

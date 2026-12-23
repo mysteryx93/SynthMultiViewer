@@ -118,11 +118,11 @@ public class CallInsightTests
         Assert.False(insight.ImplicitClip);
     }
 
-    [Fact]
-    public void Insight_BoundCall_SkipsFirstNode()
+    [Theory]
+    [InlineData("clip = core.std.BlankClip()\nclip.std.Crop(", TestDisplayName = "Insight_BoundCall_SkipsFirstNode")]
+    [InlineData("clip = core.std.BlankClip()\nclip.std.Crop(left=", TestDisplayName = "Insight_BoundNamedArgument_SkipsClip")]
+    public void Insight_BoundReceiver_SkipsFirstNode(string text)
     {
-        const string text = "clip = core.std.BlankClip()\nclip.std.Crop(";
-
         var insight = VsService().Analyze(text, text.Length, Vs).Insight!;
 
         Assert.True(insight.ImplicitClip);
@@ -144,17 +144,6 @@ public class CallInsightTests
         Assert.Equal(1, insight.ActiveParameter);
         Assert.False(insight.ImplicitClip);
         Assert.Equal("width:int:opt", insight.Overloads[0].Parameters![1]);
-    }
-
-    [Fact]
-    public void Insight_BoundNamedArgument_SkipsClip()
-    {
-        const string text = "clip = core.std.BlankClip()\nclip.std.Crop(left=";
-
-        var insight = VsService().Analyze(text, text.Length, Vs).Insight!;
-
-        Assert.True(insight.ImplicitClip);
-        Assert.Equal(1, insight.ActiveParameter);
     }
 
     [Fact]
@@ -409,7 +398,7 @@ public class CallInsightTests
         var insight = VsService().Analyze(call, call.Length, Vs).Insight;
 
         Assert.NotNull(insight);
-        Assert.Equal("Parameter 2: radius=2", OverloadProvider.ActiveParameterText(insight));
+        Assert.Equal("radius=2", insight.SelectedParameter());
     }
 
     [Fact]
@@ -708,9 +697,8 @@ public class CallInsightTests
         Assert.Contains(reply.Items, x => x.InsertionText == "radius=");
         Assert.DoesNotContain(reply.Items, x => x.InsertionText == "args=");
         Assert.NotNull(reply.Insight);
-        var active = OverloadProvider.ActiveParameterText(reply.Insight);
+        var active = reply.Insight.SelectedParameter();
         Assert.Contains("*args", active, StringComparison.Ordinal);
-        Assert.DoesNotContain("No more parameters", active, StringComparison.Ordinal);
         Assert.DoesNotContain("radius=2", active, StringComparison.Ordinal);
     }
 
@@ -726,7 +714,7 @@ public class CallInsightTests
         var insight = VsService().Analyze(named, named.Length, Vs).Insight;
 
         Assert.NotNull(insight);
-        Assert.Equal("Parameter 2: radius=2", OverloadProvider.ActiveParameterText(insight));
+        Assert.Equal("radius=2", insight.SelectedParameter());
     }
 
     [Fact]
@@ -741,9 +729,8 @@ public class CallInsightTests
         var extra = VsService().Analyze(kwargs, kwargs.Length, Vs).Insight;
 
         Assert.NotNull(extra);
-        var text = OverloadProvider.ActiveParameterText(extra);
+        var text = extra.SelectedParameter();
         Assert.Contains("**kwargs", text, StringComparison.Ordinal);
-        Assert.DoesNotContain("No more parameters", text, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -782,16 +769,16 @@ public class CallInsightTests
         var python = VsService().Analyze(helper, helper.Length, Vs).Insight;
 
         Assert.NotNull(python);
-        Assert.Contains("right_=0", OverloadProvider.ActiveParameterText(python), StringComparison.Ordinal);
+        Assert.Contains("right_=0", python.SelectedParameter(), StringComparison.Ordinal);
     }
 
     [Theory]
-    [InlineData("BlankClip(", "Parameter 2: int [length]")]
-    [InlineData("BlankClip(100,", "Parameter 3: int [width]")]
-    [InlineData("BlankClip(100, 640,", "Parameter 4: int [height]")]
-    [InlineData("BlankClip(length=100,", "Parameter 3: int [width]")]
-    [InlineData("BlankClip(length=100, width=160,", "Parameter 4: int [height]")]
-    [InlineData("BlankClip(width=640, height=", "Parameter 4: int [height]")]
+    [InlineData("BlankClip(", "int [length]")]
+    [InlineData("BlankClip(100,", "int [width]")]
+    [InlineData("BlankClip(100, 640,", "int [height]")]
+    [InlineData("BlankClip(length=100,", "int [width]")]
+    [InlineData("BlankClip(length=100, width=160,", "int [height]")]
+    [InlineData("BlankClip(width=640, height=", "int [height]")]
     public void Insight_AviSynthBlankClip_AdvancesAfterImplicitClip(string text, string active)
     {
         var parsed = AviSynthParameters.Parse(
@@ -800,7 +787,7 @@ public class CallInsightTests
         var insight = AvsService().Analyze(text, text.Length, [new Symbol("BlankClip", parsed)]).Insight;
 
         Assert.NotNull(insight);
-        Assert.Equal(active, OverloadProvider.ActiveParameterText(insight));
+        Assert.Equal(active, insight.SelectedParameter());
     }
 
     [Fact]
@@ -841,7 +828,7 @@ public class CallInsightTests
         var insight = AvsService().Analyze(text, text.Length, overloads).Insight;
 
         Assert.NotNull(insight);
-        Assert.Equal("int [right]", OverloadProvider.ActiveParameterText(insight, 1).Split(": ", 2)[^1]);
+        Assert.Equal("int [right]", insight.SelectedParameter(1));
     }
 
     [Fact]
@@ -856,8 +843,8 @@ public class CallInsightTests
         var insight = VsService().Analyze(text, text.Length, Vs).Insight;
 
         Assert.NotNull(insight);
-        Assert.Contains("height", OverloadProvider.ActiveParameterText(insight), StringComparison.Ordinal);
-        Assert.DoesNotContain("width: int", OverloadProvider.ActiveParameterText(insight), StringComparison.Ordinal);
+        Assert.Contains("height", insight.SelectedParameter(), StringComparison.Ordinal);
+        Assert.DoesNotContain("width: int", insight.SelectedParameter(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -887,8 +874,8 @@ public class CallInsightTests
         var insight = VsService().Analyze(text, text.Length, Vs).Insight;
 
         Assert.NotNull(insight);
-        Assert.Contains("**kwargs", OverloadProvider.ActiveParameterText(insight), StringComparison.Ordinal);
-        Assert.DoesNotContain("radius: int=2", OverloadProvider.ActiveParameterText(insight), StringComparison.Ordinal);
+        Assert.Contains("**kwargs", insight.SelectedParameter(), StringComparison.Ordinal);
+        Assert.DoesNotContain("radius: int=2", insight.SelectedParameter(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -933,8 +920,8 @@ public class CallInsightTests
         var insight = VsService().Analyze(text, text.Length, Vs).Insight;
 
         Assert.NotNull(insight);
-        Assert.Contains("**kwargs", OverloadProvider.ActiveParameterText(insight), StringComparison.Ordinal);
-        Assert.DoesNotContain("Parameter 1: source", OverloadProvider.ActiveParameterText(insight),
+        Assert.Contains("**kwargs", insight.SelectedParameter(), StringComparison.Ordinal);
+        Assert.DoesNotContain("source", insight.SelectedParameter(),
             StringComparison.Ordinal);
     }
 
@@ -942,10 +929,8 @@ public class CallInsightTests
     public void Insight_IndependentNewline_DoesNotCross()
     {
         const string helper = "def Filter(clip):\n    return clip\n";
-        var service = VsService(Includes(Read));
+        var service = VsService(Includes("helper", helper));
         const string text = "from helper import Filter\n(";
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
 
         var reply = service.Analyze(text, text.Length, Vs);
 
@@ -965,9 +950,7 @@ public class CallInsightTests
         var height = VsService().Analyze(optional, optional.Length, Vs).Insight;
 
         Assert.NotNull(height);
-        Assert.Contains("height: Optional[int]", OverloadProvider.ActiveParameterText(height),
-            StringComparison.Ordinal);
-        Assert.DoesNotContain("No more parameters", OverloadProvider.ActiveParameterText(height),
+        Assert.Contains("height: Optional[int]", height.SelectedParameter(),
             StringComparison.Ordinal);
     }
 
@@ -983,9 +966,7 @@ public class CallInsightTests
         var mode = VsService().Analyze(quoted, quoted.Length, Vs).Insight;
 
         Assert.NotNull(mode);
-        Assert.Contains("mode:", OverloadProvider.ActiveParameterText(mode), StringComparison.Ordinal);
-        Assert.DoesNotContain("No more parameters", OverloadProvider.ActiveParameterText(mode),
-            StringComparison.Ordinal);
+        Assert.Contains("mode:", mode.SelectedParameter(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -998,7 +979,22 @@ public class CallInsightTests
         var insight = VsService().Analyze(call, call.Length, [planes]).Insight;
 
         Assert.NotNull(insight);
-        Assert.Contains("planes:int[]", OverloadProvider.ActiveParameterText(insight), StringComparison.Ordinal);
+        Assert.Contains("planes:int[]", insight.SelectedParameter(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Analyze_CaretOnKeyword_AlignsInsightHoverAndCompletions()
+    {
+        const string text = "def f(clip, /, *, radius: int, ratio: float):\n    pass\nf(src, radius=2)";
+        var caret = text.LastIndexOf("radius", StringComparison.Ordinal) + 3;
+
+        var reply = VsService().Analyze(text, caret, []);
+
+        Assert.Equal("int", reply.Hover?.Text);
+        Assert.Equal(3, reply.Insight?.GetActiveParameter(0));
+        Assert.Contains("radius: int", reply.Insight!.SelectedParameter());
+        Assert.Contains(reply.Items, item => item.InsertionText == "radius");
+        Assert.DoesNotContain(reply.Items, item => item.InsertionText == "clip=");
     }
 
     [Fact]
@@ -1026,50 +1022,59 @@ public class CallInsightTests
         var insight = VsService().Analyze(text, text.Length, [every]).Insight;
 
         Assert.NotNull(insight);
-        Assert.Equal("No more parameters", OverloadProvider.ActiveParameterText(insight));
+        Assert.Null(insight.SelectedParameter());
         Assert.Equal(insight.ActiveParameter, insight.GetActiveParameter(0));
     }
 
     [Fact]
-    public void Insight_ExtraCommasOnFixedParameters_ShowNoMore()
+    public void Insight_ExtraCommaAfterVapourSynthArray_ShowsNoMoreParameters()
     {
-        var crop = new CallInsight([new("core.std.Crop", ["clip:vnode", "left:int:opt", "right:int:opt"])], 4, false);
+        var every = new Symbol("core.std.SelectEvery", ["clip:vnode", "cycle:int", "offsets:int[]"], ReturnType: "clip:vnode;");
+        const string text = "core.std.SelectEvery(clip, 2, [0, 1], ";
 
-        var text = OverloadProvider.ActiveParameterText(crop);
+        var insight = VsService().Analyze(text, text.Length, [every]).Insight!;
 
-        Assert.Equal("No more parameters", text);
+        Assert.Equal(3, insight.GetActiveParameter(0));
+        Assert.Null(insight.SelectedParameter());
+    }
+
+    [Theory]
+    [InlineData("clip|=source", 1)]
+    [InlineData("clip=|", 2)]
+    public void Analyze_ReceiverParameter_IsUnavailableAsKeyword(string argument, int slot)
+    {
+        var blank = new Symbol("core.std.BlankClip", [], ReturnType: "clip:vnode;");
+        var crop = new Symbol("core.std.Crop", ["clip:vnode", "left:int"], ReturnType: "clip:vnode;");
+        var text = "source = core.std.BlankClip()\nsource.std.Crop(" + argument;
+        var caret = text.IndexOf('|');
+
+        var reply = VsService().Analyze(text.Remove(caret, 1), caret, [blank, crop]);
+
+        Assert.Equal(slot, reply.Insight!.GetActiveParameter(0));
+        Assert.Null(reply.Hover);
+        Assert.DoesNotContain(reply.Items, x => x.Kind == SymbolKind.Keyword && x.InsertionText.StartsWith("clip", StringComparison.Ordinal));
     }
 
     [Fact]
-    public void Insight_ExtraCommasOnSixParameters_ShowNoMore()
+    public void Insight_KeywordForPositionalValue_ShowsNoMoreParameters()
     {
-        var six = new CallInsight(
-            [new("core.rife.RIFE", ["clip:vnode", "a:int:opt", "b:int:opt", "c:int:opt", "d:int:opt", "e:int:opt"])], 10,
-            false);
+        const string text = "def helper(width: int, height: int): pass\nhelper(1280, width=";
 
-        var text = OverloadProvider.ActiveParameterText(six);
+        var insight = VsService().Analyze(text, text.Length, []).Insight!;
 
-        Assert.Equal("No more parameters", text);
+        Assert.Equal(2, insight.GetActiveParameter(0));
     }
 
     [Fact]
-    public void Insight_ExtraCommasOnRepeatingOffsets_StayOnParameter()
+    public void Insight_RepeatingPlanes_MatchesHeadlessSlotAndPresenter()
     {
-        var every = new CallInsight([new("core.std.SelectEvery", ["clip:vnode", "cycle:int", "offsets:int[]"])], 5, false);
+        Symbol[] catalog = [new("ShufflePlanes", ["clip", "int* [planes]"])];
+        const string text = "ShufflePlanes(0, 1, 2, 3";
 
-        var text = OverloadProvider.ActiveParameterText(every);
+        var insight = AvsService().Analyze(text, text.Length, catalog).Insight!;
 
-        Assert.Contains("offsets:int[]", text, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void Insight_ExtraCommasOnRepeatingPlanes_StayOnParameter()
-    {
-        var planes = new CallInsight([new("ShufflePlanes", ["clip", "int* [planes]"])], 3, false);
-
-        var text = OverloadProvider.ActiveParameterText(planes);
-
-        Assert.Contains("int* [planes]", text, StringComparison.Ordinal);
+        Assert.Equal(1, insight.GetActiveParameter(0));
+        Assert.Contains("int* [planes]", insight.SelectedParameter(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1084,8 +1089,8 @@ public class CallInsightTests
         var insight = VsService().Analyze(text, text.Length, catalog).Insight;
 
         Assert.NotNull(insight);
-        Assert.Contains("prop_src", OverloadProvider.ActiveParameterText(insight), StringComparison.Ordinal);
-        Assert.DoesNotContain("eval:func", OverloadProvider.ActiveParameterText(insight), StringComparison.Ordinal);
+        Assert.Contains("prop_src", insight.SelectedParameter(), StringComparison.Ordinal);
+        Assert.DoesNotContain("eval:func", insight.SelectedParameter(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1101,7 +1106,7 @@ public class CallInsightTests
 
         Assert.Contains(reply.Items, x => x.InsertionText == "callback=");
         Assert.DoesNotContain(reply.Items, x => x.InsertionText == "y=");
-        Assert.DoesNotContain(reply.Insight!.Overloads[0].Parameters!.Select(ParameterNames.LocalName),
+        Assert.DoesNotContain(reply.Insight!.Overloads[0].Parameters!.Select(x => ParameterNames.ReadPython(x).Name),
             x => x == "y");
     }
 }

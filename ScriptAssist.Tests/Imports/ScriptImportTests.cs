@@ -36,7 +36,6 @@ public class ScriptImportTests
             files[name + ".avsi"] = "function " + name + "(clip c) { c }\n";
             script += "Import(\"" + name + ".avsi\")\n";
         }
-
         script += "Child79(";
         var service = new LanguageService(new AviSynthLanguage(Includes(Read)), Catalog());
         IncludeFile? Read(string specifier, string? _) =>
@@ -108,7 +107,6 @@ public class ScriptImportTests
             files["child" + i] = "def F" + i + "(clip):\n    return clip\n";
             script += "from child" + i + " import F" + i + "\n";
         }
-
         script += "F79(";
         var reads = 0;
         var language = new VapourSynthLanguage(Includes(Read));
@@ -142,7 +140,6 @@ public class ScriptImportTests
             files["child" + i] = "def F" + i + "(clip):\n    return clip\n";
             script += "from child" + i + " import F" + i + "\n";
         }
-
         script += "F149(";
         var language = new VapourSynthLanguage(Includes(Read));
         var native = Array.Empty<Symbol>();
@@ -292,6 +289,40 @@ public class ScriptImportTests
         var reply = service.Analyze(text, text.Length, Vs);
 
         Assert.Contains(reply.Items, x => x.InsertionText == "Deep");
+    }
+
+    [Fact]
+    public void Analyze_ImportedClass_OmitsMethodsFromModule()
+    {
+        var files = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["pack"] = "def QTGMC(clip):\n    return clip\nclass Wrapper:\n    def method(self, clip):\n        return clip\n"
+        };
+        var service = new LanguageService(new VapourSynthLanguage(FilesReader(files)), Catalog());
+        const string text = "import pack as p\np.";
+
+        var reply = service.Analyze(text, text.Length, Vs);
+
+        Assert.Contains(reply.Items, x => x.InsertionText == "QTGMC");
+        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "method");
+    }
+
+    [Theory]
+    [InlineData("sync", true)]
+    [InlineData("load", false)]
+    public void Analyze_ImportedCall_TypesOnlySynchronousResult(string function, bool typed)
+    {
+        var files = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["pack"] = "import vapoursynth as vs\nasync def load(clip) -> vs.VideoNode:\n    return clip\n" +
+                "def sync(clip) -> vs.VideoNode:\n    return clip\n"
+        };
+        var service = new LanguageService(new VapourSynthLanguage(FilesReader(files)), Catalog());
+        var text = $"import pack as p\nresult = p.{function}(None)\nresult.";
+
+        var reply = service.Analyze(text, text.Length, Vs);
+
+        Assert.Equal(typed, reply.Items.Any(x => x.InsertionText == "set_output"));
     }
 
     [Fact]
@@ -483,10 +514,8 @@ public class ScriptImportTests
     public void Insight_ImportedFunction_ShowsOverload()
     {
         const string helper = "def Filter(clip) -> vs.VideoNode:\n    return clip\n";
-        var service = VsService(Includes(Read));
+        var service = VsService(Includes("helper", helper));
         const string text = "from helper import Filter\nFilter(";
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
 
         var insight = service.Analyze(text, text.Length, Vs).Insight;
 
@@ -494,14 +523,13 @@ public class ScriptImportTests
         Assert.Equal("Filter", insight.Overloads[0].Name);
     }
 
-    [Fact]
-    public void Analyze_ImportedFunction_InfersReturnType()
+    [Theory]
+    [InlineData("from helper import Filter\nclip = Filter()\nclip.", TestDisplayName = "Analyze_ImportedFunction_InfersReturnType")]
+    [InlineData("from helper import Filter as\tF\nclip = F()\nclip.", TestDisplayName = "Analyze_FromImportAlias_AllowsTabBeforeName")]
+    public void Analyze_ImportedAnnotation_TypesResult(string text)
     {
         const string helper = "def Filter(clip) -> vs.VideoNode:\n    return clip\n";
-        var service = VsService(Includes(Read));
-        const string text = "from helper import Filter\nclip = Filter()\nclip.";
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
+        var service = VsService(Includes("helper", helper));
 
         var reply = service.Analyze(text, text.Length, Vs);
 
@@ -576,14 +604,12 @@ public class ScriptImportTests
     public void Analyze_ScopedImport_DoesNotLeak()
     {
         const string helper = "def Filter(clip):\n    return clip\n";
-        var service = VsService(Includes(Read));
+        var service = VsService(Includes("helper", helper));
         const string text = """
             def f():
                 from helper import Filter
             Fil
             """;
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
 
         var reply = service.Analyze(text, text.Length, Vs);
 
@@ -594,14 +620,12 @@ public class ScriptImportTests
     public void Analyze_ScopedImport_OffersInsideBody()
     {
         const string helper = "def Filter(clip):\n    return clip\n";
-        var service = VsService(Includes(Read));
+        var service = VsService(Includes("helper", helper));
         const string text = """
             def f():
                 from helper import Filter
                 Fil
             """;
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
 
         var reply = service.Analyze(text, text.Length, Vs);
 
@@ -612,14 +636,12 @@ public class ScriptImportTests
     public void Analyze_ReboundModuleAlias_OffersImportedMembers()
     {
         const string helper = "def Filter(clip):\n    return clip\n";
-        var service = VsService(Includes(Read));
+        var service = VsService(Includes("helper", helper));
         const string text = """
             local = 2
             import helper as local
             local.
             """;
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
 
         var reply = service.Analyze(text, text.Length, Vs);
 
@@ -627,17 +649,18 @@ public class ScriptImportTests
         Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
     }
 
-    [Fact]
-    public void Analyze_ParenthesizedFromImport_OffersMember()
+    [Theory]
+    [InlineData("""
+        from helper import (
+            Filter,
+        )
+        Fil
+        """, TestDisplayName = "Analyze_ParenthesizedFromImport_OffersMember")]
+    [InlineData("import package.helper\npackage.helper.", TestDisplayName = "Analyze_DottedPackageImport_OffersNestedMembers")]
+    public void Analyze_ImportForm_OffersMember(string text)
     {
         const string helper = "def Filter(clip):\n    return clip\n";
         var service = VsService(Includes(Read));
-        const string text = """
-            from helper import (
-                Filter,
-            )
-            Fil
-            """;
         IncludeFile? Read(string specifier, string? _) =>
             specifier is "helper" or "package.helper"
                 ? new IncludeFile("/plugins/" + specifier.Replace('.', '/') + ".py", helper)
@@ -663,22 +686,6 @@ public class ScriptImportTests
 
         Assert.Contains(reply.Items, x => x.InsertionText == "helper");
         Assert.DoesNotContain(reply.Items, x => x.InsertionText == "Filter");
-    }
-
-    [Fact]
-    public void Analyze_DottedPackageImport_OffersNestedMembers()
-    {
-        const string helper = "def Filter(clip):\n    return clip\n";
-        var service = VsService(Includes(Read));
-        const string text = "import package.helper\npackage.helper.";
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier is "helper" or "package.helper"
-                ? new IncludeFile("/plugins/" + specifier.Replace('.', '/') + ".py", helper)
-                : null;
-
-        var reply = service.Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "Filter");
     }
 
     [Fact]
@@ -739,30 +746,12 @@ public class ScriptImportTests
         Assert.DoesNotContain(reply.Items, x => x.InsertionText == "width");
     }
 
-    [Fact]
-    public void Analyze_PackageAndSubmoduleImports_PreserveBothSides()
+    [Theory]
+    [InlineData("import pkg\nimport pkg.sub\npkg.", TestDisplayName = "Analyze_PackageAndSubmoduleImports_PreserveBothSides")]
+    [InlineData("import pkg.sub\nimport pkg\npkg.", TestDisplayName = "Analyze_SubmoduleThenPackageImport_PreservesBothSides")]
+    public void Analyze_PackageAndSubmodule_PreserveBothSides(string text)
     {
         var service = VsService(Includes(Read));
-        const string text = "import pkg\nimport pkg.sub\npkg.";
-        IncludeFile? Read(string specifier, string? _) => specifier switch
-        {
-            "pkg" => new IncludeFile("/plugins/pkg/__init__.py", "def RootFunction():\n    return 1\n"),
-            "pkg.sub" => new IncludeFile("/plugins/pkg/sub/__init__.py", "def SubFunction():\n    return 1\n"),
-            "pkg.sub.helper" => new IncludeFile("/plugins/pkg/sub/helper.py", "def HelperFn():\n    return 1\n"),
-            _ => null
-        };
-
-        var reply = service.Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "RootFunction");
-        Assert.Contains(reply.Items, x => x.InsertionText == "sub");
-    }
-
-    [Fact]
-    public void Analyze_SubmoduleThenPackageImport_PreservesBothSides()
-    {
-        var service = VsService(Includes(Read));
-        const string text = "import pkg.sub\nimport pkg\npkg.";
         IncludeFile? Read(string specifier, string? _) => specifier switch
         {
             "pkg" => new IncludeFile("/plugins/pkg/__init__.py", "def RootFunction():\n    return 1\n"),
@@ -796,38 +785,21 @@ public class ScriptImportTests
         Assert.Contains(reply.Items, x => x.InsertionText == "helper");
     }
 
-    [Fact]
-    public void Analyze_ReboundModuleAlias_DoesNotMergeUnrelatedModules()
+    [Theory]
+    [InlineData("""
+        import helper as mod
+        import other as mod
+        mod.
+        """, TestDisplayName = "Analyze_ReboundModuleAlias_DoesNotMergeUnrelatedModules")]
+    [InlineData("""
+        import other as o
+        import helper as mod
+        import other as mod
+        o.
+        """, TestDisplayName = "Analyze_ReboundModuleAlias_LeavesOtherAliasIntact")]
+    public void Analyze_ReboundModuleAlias_KeepsModulesSeparate(string text)
     {
         var service = VsService(Includes(Read));
-        const string text = """
-            import helper as mod
-            import other as mod
-            mod.
-            """;
-        IncludeFile? Read(string specifier, string? _) => specifier switch
-        {
-            "helper" => new IncludeFile("/plugins/helper.py", "def Filter(clip):\n    return clip\n"),
-            "other" => new IncludeFile("/plugins/other.py", "def OtherFn():\n    return 1\n"),
-            _ => null
-        };
-
-        var reply = service.Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "OtherFn");
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "Filter");
-    }
-
-    [Fact]
-    public void Analyze_ReboundModuleAlias_LeavesOtherAliasIntact()
-    {
-        var service = VsService(Includes(Read));
-        const string text = """
-            import other as o
-            import helper as mod
-            import other as mod
-            o.
-            """;
         IncludeFile? Read(string specifier, string? _) => specifier switch
         {
             "helper" => new IncludeFile("/plugins/helper.py", "def Filter(clip):\n    return clip\n"),
@@ -932,10 +904,8 @@ public class ScriptImportTests
             def _private(clip):
                 return clip
             """;
-        var service = VsService(Includes(Read));
+        var service = VsService(Includes("helper", helper));
         const string text = "from helper import *\nFil";
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
 
         var reply = service.Analyze(text, text.Length, Vs);
 
@@ -951,10 +921,8 @@ public class ScriptImportTests
             def _private(clip):
                 return clip
             """;
-        var service = VsService(Includes(Read));
+        var service = VsService(Includes("helper", helper));
         const string text = "from helper import *\n_pri";
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
 
         var reply = service.Analyze(text, text.Length, Vs);
 
@@ -970,10 +938,8 @@ public class ScriptImportTests
             def _private(clip):
                 return clip
             """;
-        var service = VsService(Includes(Read));
+        var service = VsService(Includes("helper", helper));
         const string text = "from helper import _private\n_pri";
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
 
         var reply = service.Analyze(text, text.Length, Vs);
 
@@ -989,15 +955,13 @@ public class ScriptImportTests
             def _private(clip):
                 return clip
             """;
-        var service = VsService(Includes(Read));
+        var service = VsService(Includes("helper", helper));
         const string text = """
             def Filter(clip, radius=2):
                 return clip
             from helper import *
             Filter(
             """;
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
 
         var insight = service.Analyze(text, text.Length, Vs).Insight;
 
@@ -1014,10 +978,8 @@ public class ScriptImportTests
                 return clip
             Filter = None
             """;
-        var service = VsService(Includes(Read));
+        var service = VsService(Includes("helper", helper));
         const string text = "from helper import Filter\nFilter(";
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
 
         var insight = service.Analyze(text, text.Length, Vs).Insight;
 
@@ -1032,10 +994,8 @@ public class ScriptImportTests
                 return clip
             Filter = None
             """;
-        var service = VsService(Includes(Read));
+        var service = VsService(Includes("helper", helper));
         const string text = "from helper import Filter\nclip = Filter()\nclip.";
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
 
         var reply = service.Analyze(text, text.Length, Vs);
 
@@ -1046,28 +1006,12 @@ public class ScriptImportTests
     public void Analyze_ImportAlias_AllowsTabAroundAs()
     {
         const string helper = "def Filter(clip) -> vs.VideoNode:\n    return clip\n";
-        var service = VsService(Includes(Read));
+        var service = VsService(Includes("helper", helper));
         const string text = "import helper\tas h\nh.";
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
 
         var reply = service.Analyze(text, text.Length, Vs);
 
         Assert.Contains(reply.Items, x => x.InsertionText == "Filter");
-    }
-
-    [Fact]
-    public void Analyze_FromImportAlias_AllowsTabBeforeName()
-    {
-        const string helper = "def Filter(clip) -> vs.VideoNode:\n    return clip\n";
-        var service = VsService(Includes(Read));
-        const string text = "from helper import Filter as\tF\nclip = F()\nclip.";
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
-
-        var reply = service.Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
     }
 
     [Fact]
@@ -1242,11 +1186,12 @@ public class ScriptImportTests
         Assert.Equal("A", insight.Overloads[0].Name);
     }
 
-    [Fact]
-    public void Analyze_CyclicImport_SeesDeclarationsAlreadyEncountered()
+    [Theory]
+    [InlineData("import a\nimport b\nb.", TestDisplayName = "Analyze_CyclicImport_SeesDeclarationsAlreadyEncountered")]
+    [InlineData("import b\nb.", TestDisplayName = "Analyze_CyclicImport_SeesDeclarationsThroughB")]
+    public void Analyze_CyclicImport_SeesEarlierDeclarations(string text)
     {
         var service = VsService(Includes(Read));
-        const string text = "import a\nimport b\nb.";
         IncludeFile? Read(string specifier, string? _) => specifier switch
         {
             "a" or "/a.py" => new IncludeFile("/a.py", "def First():\n    return 1\nimport b\n"),
@@ -1260,20 +1205,59 @@ public class ScriptImportTests
     }
 
     [Fact]
-    public void Analyze_CyclicImport_SeesDeclarationsThroughB()
+    public void Analyze_WarmCycle_ExposesOnlyAlreadyExecutedDeclarations()
     {
+        const string text = "import a\nimport b\nb.";
+        var reads = 0;
         var service = VsService(Includes(Read));
-        const string text = "import b\nb.";
-        IncludeFile? Read(string specifier, string? _) => specifier switch
+        var cold = service.Analyze(text, text.Length, Vs);
+        var coldReads = reads;
+        IncludeFile? Read(string specifier, string? _)
         {
-            "a" or "/a.py" => new IncludeFile("/a.py", "def First():\n    return 1\nimport b\n"),
-            "b" or "/b.py" => new IncludeFile("/b.py", "from a import First\n"),
-            _ => null
-        };
+            reads++;
+            return specifier switch
+            {
+                "a" => new IncludeFile("/a.py", "def Before():\n    pass\nimport b\ndef After():\n    pass\n"),
+                "b" => new IncludeFile("/b.py", "from a import Before, After\n"),
+                _ => null
+            };
+        }
 
-        var reply = service.Analyze(text, text.Length, Vs);
+        var warm = service.Analyze(text + " ", text.Length, Vs);
 
-        Assert.Contains(reply.Items, x => x.InsertionText == "First");
+        Assert.Contains(cold.Items, item => item.InsertionText == "Before");
+        Assert.DoesNotContain(cold.Items, item => item.InsertionText == "After");
+        Assert.Equal(cold.Items.Select(item => item.InsertionText), warm.Items.Select(item => item.InsertionText));
+        Assert.Equal(coldReads, reads);
+    }
+
+    [Fact]
+    public void Analyze_WarmAviSynthDiamond_KeepsEachOverloadOnce()
+    {
+        const string text = "Import(\"left.avsi\")\nImport(\"right.avsi\")\nFilter(";
+        var reads = 0;
+        var service = AvsService(Includes(Read));
+        var cold = service.Analyze(text, text.Length, []);
+        var coldReads = reads;
+        IncludeFile? Read(string specifier, string? _)
+        {
+            reads++;
+            return specifier switch
+            {
+                "left.avsi" => new IncludeFile("/left.avsi", "Import(\"common.avsi\")\n"),
+                "right.avsi" => new IncludeFile("/right.avsi", "Import(\"common.avsi\")\n"),
+                "common.avsi" => new IncludeFile("/common.avsi",
+                    "function Filter(int x) { x }\nfunction Filter(int x, float y) { x }\n"),
+                _ => null
+            };
+        }
+
+        var warm = service.Analyze(text + " ", text.Length, []);
+
+        Assert.Equal(2, cold.Insight!.Overloads.Count);
+        Assert.Equal(cold.Insight.Overloads.Select(symbol => symbol.Signature),
+            warm.Insight!.Overloads.Select(symbol => symbol.Signature));
+        Assert.Equal(coldReads, reads);
     }
 
     [Fact]
@@ -1306,7 +1290,6 @@ public class ScriptImportTests
         {
             script += "import m" + i + "\n";
         }
-
         var service = VsService(Includes(Read));
         IncludeFile? Read(string specifier, string? _)
         {
@@ -1316,7 +1299,7 @@ public class ScriptImportTests
 
         service.Analyze(script, script.Length, []);
 
-        Assert.Equal(IncludeCache.ImportWorkLimit, reads);
+        Assert.Equal(IncludeCache<VapourSynthModuleParse>.ImportWorkLimit, reads);
     }
 
     [Fact]
@@ -1328,7 +1311,6 @@ public class ScriptImportTests
         {
             script += "Import(\"m" + i + ".avsi\")\n";
         }
-
         var service = new LanguageService(new AviSynthLanguage(Includes(Read)), Catalog());
         IncludeFile? Read(string specifier, string? _)
         {
@@ -1338,18 +1320,17 @@ public class ScriptImportTests
 
         service.Analyze(script, script.Length, []);
 
-        Assert.Equal(IncludeCache.ImportWorkLimit, reads);
+        Assert.Equal(IncludeCache<AviSynthInclude>.ImportWorkLimit, reads);
     }
 
     [Fact]
     public void Analyze_WorkLimit_DoesNotCachePartialPackage()
     {
         var script = "";
-        for (var i = 0; i < IncludeCache.ImportWorkLimit - 1; i++)
+        for (var i = 0; i < IncludeCache<VapourSynthModuleParse>.ImportWorkLimit - 1; i++)
         {
             script += "import m" + i + "\n";
         }
-
         script += "import pkg\n";
         var service = VsService(Includes(Read));
         service.Analyze(script, script.Length, []);
@@ -1364,5 +1345,38 @@ public class ScriptImportTests
         var reply = service.Analyze(small, small.Length, []);
 
         Assert.Contains(reply.Items, x => x.InsertionText == "Foo");
+    }
+
+    [Fact]
+    public void Analyze_SubmoduleReplacesUnrelatedAlias_KeepsModulesSeparate()
+    {
+        const string text = "import pkg.sub\nimport alpha\n";
+        var service = VsService(FilesReader(new Dictionary<string, string>
+        {
+            ["pkg"] = "import alpha as sub\n",
+            ["pkg.sub"] = "import pkg.sub as again\ndef Sub():\n    pass\n",
+            ["alpha"] = "import alpha as again\ndef Alpha():\n    pass\n"
+        }));
+
+        var package = service.Analyze(text + "pkg.sub.", text.Length + 8, []);
+        var alpha = service.Analyze(text + "alpha.", text.Length + 6, []);
+
+        Assert.Equal(["again", "Sub"], package.Items.Select(x => x.InsertionText).Order(StringComparer.OrdinalIgnoreCase));
+        Assert.Equal(["again", "Alpha"], alpha.Items.Select(x => x.InsertionText).Order(StringComparer.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void Analyze_GenericFunctionInModule_ExportsDeclarationOnly()
+    {
+        const string text = "import helper\nhelper.";
+        var service = VsService(FilesReader(new Dictionary<string, string>
+        {
+            ["helper"] = "def pick[T](n: T):\n    import inner\n    return n\n",
+            ["inner"] = "def Hidden():\n    pass\n"
+        }));
+
+        var reply = service.Analyze(text, text.Length, []);
+
+        Assert.Equal("pick", Assert.Single(reply.Items).InsertionText);
     }
 }

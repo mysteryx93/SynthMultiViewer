@@ -8,7 +8,7 @@ namespace HanumanInstitute.SynthMultiViewer.Tests;
 /// <summary>
 /// Records dialogs and supplies scripted results without showing views.
 /// </summary>
-internal sealed class FakeDialogManager : DialogManager
+internal class FakeDialogManager : DialogManager
 {
     public FakeDialogManager() : base(viewLocator: new ViewLocator()) { }
 

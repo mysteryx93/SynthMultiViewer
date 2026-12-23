@@ -3,7 +3,7 @@ namespace HanumanInstitute.ScriptAssist.AviSynth;
 /// <summary>
 /// Maps a native AviSynth dump and autoload scripts into catalog symbols.
 /// </summary>
-public sealed class AviSynthSymbolSource : ISymbolSource
+internal class AviSynthSymbolSource : ISymbolSource
 {
     private static readonly string[] ScriptExtensions = [".avsi", ".avs"];
     private readonly IAviSynthNativeCatalog _native;
@@ -43,8 +43,9 @@ public sealed class AviSynthSymbolSource : ISymbolSource
                 continue;
             }
 
-            parsed.AddRange(AviSynthFunctions.Parse(text, lexer));
-            AviSynthFunctions.AddImports(text, file, _includes, parsed, visited, lexer, CancellationToken.None);
+            var script = AviSynthInclude.Parse(text, lexer, CancellationToken.None);
+            parsed.AddRange(script.Members);
+            AviSynthFunctions.AddImports(script.Imports, file, _includes, parsed, visited, lexer, CancellationToken.None);
         }
 
         return AviSynthFunctions.UnionByName(mapped, parsed);

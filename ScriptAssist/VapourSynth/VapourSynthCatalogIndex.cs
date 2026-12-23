@@ -5,7 +5,7 @@ namespace HanumanInstitute.ScriptAssist.VapourSynth;
 /// <summary>
 /// Groups catalog functions by plugin namespace for member lookup.
 /// </summary>
-internal sealed class VapourSynthCatalogIndex
+internal class VapourSynthCatalogIndex
 {
     private static readonly ConditionalWeakTable<IReadOnlyList<Symbol>, VapourSynthCatalogIndex> Indexes = new();
 
@@ -164,7 +164,7 @@ internal sealed class VapourSynthCatalogIndex
         return function.Length > 0 && !function.Contains('.', StringComparison.Ordinal);
     }
 
-    private sealed class NamespaceEntry(string ns, string? title)
+    private class NamespaceEntry(string ns, string? title)
     {
         public Symbol Namespace { get; } = new(ns, null, SymbolKind.Namespace,
             ReturnType: title.HasValue() ? title : VapourSynthTypes.PluginLabel);

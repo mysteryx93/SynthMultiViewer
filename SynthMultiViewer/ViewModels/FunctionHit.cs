@@ -3,7 +3,7 @@ namespace HanumanInstitute.SynthMultiViewer.ViewModels;
 /// <summary>
 /// A search hit that keeps the plugin or group next to the function name.
 /// </summary>
-public sealed record FunctionHit(string Group, BrowseFunction Function)
+public record FunctionHit(string Group, BrowseFunction Function)
 {
     /// <summary>
     /// Gets the function name used for display and type-ahead.

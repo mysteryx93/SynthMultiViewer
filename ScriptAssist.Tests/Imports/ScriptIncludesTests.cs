@@ -77,7 +77,7 @@ public class ScriptIncludesTests
     [InlineData("clip", null)]
     public void Parse_PythonParameter_ReturnsType(string parameter, string? expected)
     {
-        var type = ParameterNames.PythonType(parameter);
+        var type = ParameterNames.ReadPython(parameter).Type;
 
         Assert.Equal(expected, type);
     }
@@ -116,7 +116,7 @@ public class ScriptIncludesTests
             }
             """;
 
-        var symbols = AviSynthFunctions.Parse(text, new AviSynthLanguage().Lexer);
+        var symbols = AviSynthInclude.Parse(text, new AviSynthLanguage().Lexer, CancellationToken.None).Members;
 
         var qtgmc = Assert.Single(symbols);
         Assert.Equal("QTGMC", qtgmc.Name);
@@ -146,6 +146,21 @@ public class ScriptIncludesTests
         Assert.Equal(["clip Input", "int \"TR0\""], qtgmc.Parameters!);
         var crop = Assert.Single(merged, x => x.Name == "Crop");
         Assert.Equal(["clip", "int [left]", "int [top]"], crop.Parameters!);
+    }
+
+    [Theory]
+    [InlineData("int", "int", true)]
+    [InlineData("int*", "int*", true)]
+    [InlineData("int*", "int+", false)]
+    public void UnionByName_AdjacentQuotedParameter_RespectsTypeShape(string nativeType, string scriptType, bool matches)
+    {
+        var script = $"function Sample(clip source, {scriptType}\"level\") {{ return source }}";
+        Symbol[] native = [new("Sample", ["clip", nativeType])];
+        var parsed = AviSynthInclude.Parse(script, new AviSynthLanguage().Lexer, CancellationToken.None).Members;
+
+        var merged = AviSynthFunctions.UnionByName(native, parsed);
+
+        Assert.Equal(matches ? parsed[0].Signature : native[0].Signature, Assert.Single(merged).Signature);
     }
 
     [Fact]
@@ -204,42 +219,6 @@ public class ScriptIncludesTests
 
         var foo = Assert.Single(merged, x => x.Name == "Foo");
         Assert.Equal(["int"], foo.Parameters!);
-    }
-
-    [Fact]
-    public void Parse_NestedDefs_IgnoresClassMethods()
-    {
-        const string text = """
-            def QTGMC(clip, Preset='Slow'):
-                return clip
-            class Wrapper:
-                def method(self, clip):
-                    return clip
-            """;
-
-        var symbols = VapourSynthFunctions.Parse(text, new VapourSynthLanguage().Lexer);
-
-        var qtgmc = Assert.Single(symbols);
-        Assert.Equal("QTGMC", qtgmc.Name);
-        Assert.Equal(["clip", "Preset='Slow'"], qtgmc.Parameters!);
-    }
-
-    [Fact]
-    public void Parse_AsyncDef_OmitsReturnType()
-    {
-        const string text = """
-            async def load(clip) -> vs.VideoNode:
-                return clip
-            def sync(clip) -> vs.VideoNode:
-                return clip
-            """;
-
-        var symbols = VapourSynthFunctions.Parse(text, new VapourSynthLanguage().Lexer);
-
-        var load = Assert.Single(symbols, x => x.Name == "load");
-        var sync = Assert.Single(symbols, x => x.Name == "sync");
-        Assert.Null(load.ReturnType);
-        Assert.Equal("vnode", sync.ReturnType);
     }
 
     [Fact]
@@ -324,19 +303,5 @@ public class ScriptIncludesTests
         var parsed = AviSynthParameters.Parse(format);
 
         Assert.Null(parsed);
-    }
-
-    [Fact]
-    public void Parse_LoadImports_ReturnsImportedFunctions()
-    {
-        const string avsi = "function Helper(clip c) { }\n";
-        var lexer = new AviSynthLanguage().Lexer;
-        IncludeFile? Read(string specifier, string? _) => specifier is "helper.avsi" or "/h.avsi"
-            ? new IncludeFile("/h.avsi", avsi)
-            : null;
-
-        var symbols = AviSynthFunctions.LoadImports("Import(\"helper.avsi\")", null, Includes(Read), lexer);
-
-        Assert.Contains(symbols, x => x.Name.Equals("Helper", StringComparison.OrdinalIgnoreCase));
     }
 }

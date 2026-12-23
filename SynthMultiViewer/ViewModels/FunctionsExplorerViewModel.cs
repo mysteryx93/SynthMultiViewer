@@ -3,10 +3,7 @@ using System.ComponentModel;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
 using HanumanInstitute.MvvmDialogs;
-using HanumanInstitute.ScriptAssist.Services;
-using HanumanInstitute.ScriptAssist.VapourSynth;
 using HanumanInstitute.SynthMultiViewer.Helpers;
-using HanumanInstitute.SynthMultiViewer.Services;
 using Splat;
 
 namespace HanumanInstitute.SynthMultiViewer.ViewModels;
@@ -18,14 +15,12 @@ public partial class FunctionsExplorerViewModel : WorkspaceViewModel, IViewClose
 {
     private int _load;
     private int _browseVersion = -1;
-    private string _language = ScriptLanguageFactory.VapourSynth;
+    private ScriptLanguage _language;
     private string _text = "";
     private string? _path;
     private IEditorViewModel? _loaded;
-    private CancellationTokenSource? _browseCts;
+    private CancellationTokenSource? _requests;
     private IDisposable? _editorWatch;
-    private string? _packageKey;
-    private IReadOnlyList<string>? _packages;
     private FunctionHit[] _catalog = [];
 
     /// <summary>
@@ -55,11 +50,6 @@ public partial class FunctionsExplorerViewModel : WorkspaceViewModel, IViewClose
     /// Gets or sets the factory used to browse and refresh catalogs. The locator is used when null.
     /// </summary>
     public IScriptLanguageFactory? Languages { get; set; }
-
-    /// <summary>
-    /// Gets or sets the disk used to list installed Python packages. The locator is used when null.
-    /// </summary>
-    public IFileSystemService? Files { get; set; }
 
     /// <summary>
     /// Gets or sets the session placement bound by the explorer window.
@@ -103,7 +93,7 @@ public partial class FunctionsExplorerViewModel : WorkspaceViewModel, IViewClose
     public partial bool IsSearching { get; set; }
 
     /// <summary>
-    /// Gets a short error from the last failed reload, or null.
+    /// Gets a short error from the last failed reload or insertion, or null.
     /// </summary>
     [Reactive]
     public partial string? Error { get; set; }
@@ -143,7 +133,7 @@ public partial class FunctionsExplorerViewModel : WorkspaceViewModel, IViewClose
     /// <summary>
     /// Inserts the selected function at the editor caret.
     /// </summary>
-    public RxCommandVoid Insert => field ??= ReactiveCommand.Create(InsertImpl,
+    public RxCommandVoid Insert => field ??= ReactiveCommand.CreateFromTask(InsertAsync,
         this.WhenAnyValue(x => x.CanInsert));
 
     /// <summary>
@@ -163,7 +153,7 @@ public partial class FunctionsExplorerViewModel : WorkspaceViewModel, IViewClose
     /// </summary>
     public void OnClosed()
     {
-        CancelBrowse();
+        CancelRequests();
         _editorWatch?.Dispose();
         _editorWatch = null;
         _load++;
@@ -187,8 +177,6 @@ public partial class FunctionsExplorerViewModel : WorkspaceViewModel, IViewClose
     /// </summary>
     public async Task RefreshAsync()
     {
-        _packages = null;
-        _packageKey = null;
         ResolveLanguages()?.Refresh();
         await ReloadAsync();
     }
@@ -224,9 +212,9 @@ public partial class FunctionsExplorerViewModel : WorkspaceViewModel, IViewClose
     /// </summary>
     public async Task ReloadAsync()
     {
-        CancelBrowse();
+        CancelRequests();
         var cts = new CancellationTokenSource();
-        _browseCts = cts;
+        _requests = cts;
         var token = cts.Token;
         var editor = Editor;
         CaptureEditor();
@@ -243,13 +231,7 @@ public partial class FunctionsExplorerViewModel : WorkspaceViewModel, IViewClose
         try
         {
             Error = null;
-            IReadOnlyList<string>? extra = null;
-            if (_language == ScriptLanguageFactory.VapourSynth)
-            {
-                extra = await LoadPackagesAsync(token);
-            }
-
-            var groups = await languages.BrowseAsync(_language, _text, token, _path, extra);
+            var groups = await languages.BrowseAsync(_language, _text, token, _path);
             if (load != _load || token.IsCancellationRequested)
             {
                 return;
@@ -279,38 +261,9 @@ public partial class FunctionsExplorerViewModel : WorkspaceViewModel, IViewClose
         }
     }
 
-    private async Task<IReadOnlyList<string>?> LoadPackagesAsync(CancellationToken token)
-    {
-        var files = ResolveFiles();
-        if (files == null)
-        {
-            return null;
-        }
-
-        var cachedKey = _packageKey;
-        var cached = _packages;
-        var extra = await Task.Run(() =>
-        {
-            var found = VapourSynthIncludeSource.SearchRoots();
-            var current = string.Join('\0', found);
-            if (cached != null && cachedKey == current)
-            {
-                return (Key: current, Names: cached);
-            }
-
-            return (Key: current, Names: ScriptPackages.List(found, files, token));
-        }, token);
-        if (!token.IsCancellationRequested)
-        {
-            _packageKey = extra.Key;
-            _packages = extra.Names;
-        }
-
-        return extra.Names;
-    }
-
     private void OnEditorChanged(IEditorViewModel? editor)
     {
+        CancelRequests();
         _editorWatch?.Dispose();
         _editorWatch = null;
         _loaded = null;
@@ -334,11 +287,12 @@ public partial class FunctionsExplorerViewModel : WorkspaceViewModel, IViewClose
         _ = ReloadAsync();
     }
 
-    private void CancelBrowse()
+    // Ends the browse and insertion requests made for the loaded editor.
+    private void CancelRequests()
     {
-        _browseCts?.Cancel();
-        _browseCts?.Dispose();
-        _browseCts = null;
+        _requests?.Cancel();
+        _requests?.Dispose();
+        _requests = null;
     }
 
     private void OnTextReplaced(int offset, int removal, int insertion)
@@ -463,7 +417,7 @@ public partial class FunctionsExplorerViewModel : WorkspaceViewModel, IViewClose
             return;
         }
 
-        _language = Editor.Kind.ToString();
+        _language = Editor.Kind.ToLanguage();
         _text = Editor.Script;
         _path = Editor.FileName;
         _browseVersion = Editor.DocumentVersion;
@@ -488,7 +442,7 @@ public partial class FunctionsExplorerViewModel : WorkspaceViewModel, IViewClose
             Hits.Replace(hits);
             Functions.Replace([]);
             SelectedHit = keep != null
-                ? Hits.FirstOrDefault(item => SameFunction(item.Function, keep) &&
+                ? Hits.FirstOrDefault(item => item.Function == keep &&
                                               (keepGroup == null || item.Group == keepGroup)) ??
                   Hits.ElementAtOrDefault(0)
                 : Hits.ElementAtOrDefault(0);
@@ -507,7 +461,7 @@ public partial class FunctionsExplorerViewModel : WorkspaceViewModel, IViewClose
 
         Functions.Replace(SelectedGroup.Functions);
         SelectedFunction = keep != null
-            ? Functions.FirstOrDefault(item => SameFunction(item, keep)) ?? Functions.ElementAtOrDefault(0)
+            ? Functions.FirstOrDefault(item => item == keep) ?? Functions.ElementAtOrDefault(0)
             : Functions.ElementAtOrDefault(0);
     }
 
@@ -518,10 +472,6 @@ public partial class FunctionsExplorerViewModel : WorkspaceViewModel, IViewClose
         string.Concat(hit.Group, ".", hit.Function.Name)
             .Contains(filter, StringComparison.OrdinalIgnoreCase);
 
-    private static bool SameFunction(BrowseFunction left, BrowseFunction right) =>
-        left.InsertText == right.InsertText && left.Import == right.Import &&
-        left.Signature == right.Signature && left.Offset == right.Offset;
-
     private static int CompareHits(FunctionHit left, FunctionHit right)
     {
         var names = string.Compare(left.Function.Name, right.Function.Name, StringComparison.OrdinalIgnoreCase);
@@ -530,37 +480,56 @@ public partial class FunctionsExplorerViewModel : WorkspaceViewModel, IViewClose
             : string.Compare(left.Group, right.Group, StringComparison.OrdinalIgnoreCase);
     }
 
-    private void InsertImpl()
+    // Applies the edits planned for the current document and caret, unless either changed while they were planned.
+    private async Task InsertAsync()
     {
-        if (!CanInsert || Editor == null || SelectedFunction == null)
+        if (!CanInsert || Editor is not { } editor || SelectedFunction is not { } function ||
+            ResolveLanguages() is not { } languages)
         {
             return;
         }
 
-        var function = SelectedFunction;
-        Editor.BeginUndoGroup();
+        Error = null;
+        // Reloading, closing, and any change of editor, language, or path cancel this token.
+        var token = _requests?.Token ?? CancellationToken.None;
+        var version = editor.DocumentVersion;
+        var caret = editor.CaretOffset;
+        InsertionPlan? plan;
         try
         {
-            if (function.Import.HasText())
+            plan = await languages.PlanInsertAsync(editor.Kind.ToLanguage(), function, editor.Script,
+                caret, token, editor.FileName);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        if (token.IsCancellationRequested || plan?.Invalidated.IsCancellationRequested == true ||
+            editor.DocumentVersion != version || editor.CaretOffset != caret)
+        {
+            return;
+        }
+
+        if (plan == null)
+        {
+            Error = $"{function.Name} is not available at the caret.";
+            return;
+        }
+
+        editor.BeginUndoGroup();
+        try
+        {
+            foreach (var edit in plan.Edits.Reverse())
             {
-                var plan = VapourSynthImports.Plan(Editor.Script, function.Import);
-                if (plan.Needed)
-                {
-                    Editor.Insert(plan.Offset, plan.Text);
-                }
+                editor.Insert(edit.Offset, edit.Text);
             }
 
-            var text = function.InsertText;
-            var caret = Editor.CaretOffset;
-            Editor.InsertAtCaret(text);
-            if (text.EndsWith("()", StringComparison.Ordinal))
-            {
-                Editor.CaretOffset = caret + text.Length - 1;
-            }
+            editor.CaretOffset = plan.Caret;
         }
         finally
         {
-            Editor.EndUndoGroup();
+            editor.EndUndoGroup();
         }
     }
 
@@ -577,7 +546,7 @@ public partial class FunctionsExplorerViewModel : WorkspaceViewModel, IViewClose
     /// <summary>
     /// Replaces items with one collection reset.
     /// </summary>
-    public sealed class BatchList<T> : ObservableCollection<T>
+    public class BatchList<T> : ObservableCollection<T>
     {
         /// <summary>
         /// Replaces the contents and raises a single reset.
@@ -599,7 +568,4 @@ public partial class FunctionsExplorerViewModel : WorkspaceViewModel, IViewClose
 
     private IScriptLanguageFactory? ResolveLanguages() =>
         Languages ?? Locator.Current.GetService<IScriptLanguageFactory>();
-
-    private IFileSystemService? ResolveFiles() =>
-        Files ?? Locator.Current.GetService<IFileSystemService>();
 }

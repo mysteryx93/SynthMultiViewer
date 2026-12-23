@@ -9,6 +9,13 @@ using static AssistHarness;
 [SuppressMessage("Usage", "xUnit1051:Calls to methods which accept CancellationToken should use TestContext.Current.CancellationToken")]
 public class AviSynthLanguageTests
 {
+    private static readonly IReadOnlyList<Symbol> ClipFilters =
+    [
+        new("Crop", ["clip", "int [left]", "int [top]"]),
+        new("Width", ["clip"]),
+        new("BlankClip", ["int [width]"])
+    ];
+
     [Fact]
     public void Analyze_GlobalAssignment_Completes()
     {
@@ -88,17 +95,68 @@ public class AviSynthLanguageTests
         Assert.DoesNotContain(reply.Items, x => x.InsertionText == "Crop");
     }
 
-    [Fact]
-    public void Analyze_FunctionParameter_OffersClipFilters()
+    [Theory]
+    [InlineData("""
+        function Foo(clip C, int "amount") {
+            C.
+        """, TestDisplayName = "Analyze_FunctionParameter_OffersClipFilters")]
+    [InlineData("""
+        src = last
+        function Foo(clip C) {
+            src.
+        """, TestDisplayName = "Analyze_ScriptName_VisibleInsideFunction")]
+    [InlineData("""
+        function Foo(clip C) {
+            global g = C
+        }
+        g.
+        """, TestDisplayName = "Analyze_GlobalInsideFunction_LiftsClip")]
+    [InlineData("""
+        function Foo(clip clp, \
+            int "n")
+        {
+            clp = Default(clp, last)
+            clp.
+        """, TestDisplayName = "Analyze_TrailingHeaderContinuation_KeepsClip")]
+    [InlineData("""
+        function Foo(clip C,
+        \ int "n")
+        {
+            C.
+        """, TestDisplayName = "Analyze_LeadingHeaderContinuation_KeepsClip")]
+    [InlineData("""
+        function Foo(clip C)
+        function Bar(clip D) {
+            D.
+        """, TestDisplayName = "Analyze_HeaderWithoutBrace_DoesNotCaptureNextFunction")]
+    [InlineData("""
+        src = last.Crop(0, 0, \
+        2, 2)
+        src.
+        """, TestDisplayName = "Analyze_ContinuedAssignment_KeepsClipType")]
+    [InlineData("src = true ? last : last.Crop(0, 0, 2, 2)\nsrc.", TestDisplayName = "Analyze_TernaryAssignment_KeepsClipType")]
+    [InlineData("src = (FrameDouble ? Interleave(last, last) : last)\nsrc.", TestDisplayName = "Analyze_ParenthesizedTernary_KeepsClipType")]
+    [InlineData("""
+        path = "movie.mkv"
+        clip = BlankClip()
+        clip.
+        """, TestDisplayName = "Analyze_AssignmentAfterString_StillBindsClip")]
+    [InlineData("""
+        path =
+        clip = BlankClip()
+        clip.
+        """, TestDisplayName = "Analyze_AssignmentAfterUnfinishedString_StillBindsClip")]
+    [InlineData("""
+        function F(clip c) { source = c
+        source.
+        """, TestDisplayName = "Analyze_AssignmentAfterOpeningBrace_Binds")]
+    [InlineData("""
+        function F(clip c) { global source = c }
+        source.
+        """, TestDisplayName = "Analyze_SameLineClosingBrace_DoesNotCaptureAssignment")]
+    public void Analyze_ClipValue_OffersClipFilters(string text)
     {
-        var crop = new Symbol("Crop", ["clip", "int [left]"]);
-        var width = new Symbol("Width", ["clip"]);
-        const string text = """
-            function Foo(clip C, int "amount") {
-                C.
-            """;
-
-        var reply = AvsService().Analyze(text, text.Length, [crop, width]);
+        var reply = AvsService().Analyze(text, text.Length, ClipFilters);
 
         Assert.Contains(reply.Items, x => x.InsertionText == "Crop");
     }
@@ -120,103 +178,48 @@ public class AviSynthLanguageTests
         Assert.Equal("clip", hover.Text);
     }
 
-    [Fact]
-    public void Analyze_AssignedWidthCall_DoesNotOfferClipFilters()
+    [Theory]
+    [InlineData("""
+        function Foo(clip C) {
+            nw = C.Width()
+            nw.
+        """, TestDisplayName = "Analyze_AssignedWidthCall_DoesNotOfferClipFilters")]
+    [InlineData("""
+        function Foo(clip C) {
+            inner = C
+            return inner
+        }
+        C.
+        """, TestDisplayName = "Analyze_ClosedFunctionParameter_DoesNotLeak")]
+    [InlineData("""
+        function Foo(clip C) {
+            inner = C
+            return inner
+        }
+        inner.
+        """, TestDisplayName = "Analyze_ClosedFunctionLocal_DoesNotLeak")]
+    [InlineData("""
+        function Foo(clip C) {
+            n = C.Width
+            n.
+        """, TestDisplayName = "Analyze_AssignedWidthProperty_DoesNotOfferClipFilters")]
+    [InlineData("""
+        function Foo(clip C)
+        function Bar(clip D) {
+            return D
+        }
+        C.
+        """, TestDisplayName = "Analyze_HeaderWithoutBrace_DoesNotLeakParameter")]
+    [InlineData("""
+        source = BlankClip()
+        result = source.Width[0]
+        result.
+        """, TestDisplayName = "Analyze_IndexedWidth_DoesNotKeepClipType")]
+    public void Analyze_OtherValue_OmitsClipFilters(string text)
     {
-        var crop = new Symbol("Crop", ["clip", "int [left]"]);
-        var width = new Symbol("Width", ["clip"]);
-        const string text = """
-            function Foo(clip C) {
-                nw = C.Width()
-                nw.
-            """;
-
-        var reply = AvsService().Analyze(text, text.Length, [crop, width]);
+        var reply = AvsService().Analyze(text, text.Length, ClipFilters);
 
         Assert.DoesNotContain(reply.Items, x => x.InsertionText == "Crop");
-    }
-
-    [Fact]
-    public void Analyze_ClosedFunctionParameter_DoesNotLeak()
-    {
-        var crop = new Symbol("Crop", ["clip", "int [left]"]);
-        const string text = """
-            function Foo(clip C) {
-                inner = C
-                return inner
-            }
-            C.
-            """;
-
-        var reply = AvsService().Analyze(text, text.Length, [crop]);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "Crop");
-    }
-
-    [Fact]
-    public void Analyze_ClosedFunctionLocal_DoesNotLeak()
-    {
-        var crop = new Symbol("Crop", ["clip", "int [left]"]);
-        const string text = """
-            function Foo(clip C) {
-                inner = C
-                return inner
-            }
-            inner.
-            """;
-
-        var reply = AvsService().Analyze(text, text.Length, [crop]);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "Crop");
-    }
-
-    [Fact]
-    public void Analyze_ScriptName_VisibleInsideFunction()
-    {
-        var crop = new Symbol("Crop", ["clip", "int [left]"]);
-        const string text = """
-            src = last
-            function Foo(clip C) {
-                src.
-            """;
-
-        var reply = AvsService().Analyze(text, text.Length, [crop]);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "Crop");
-    }
-
-    [Fact]
-    public void Analyze_GlobalInsideFunction_LiftsClip()
-    {
-        var crop = new Symbol("Crop", ["clip", "int [left]"]);
-        const string text = """
-            function Foo(clip C) {
-                global g = C
-            }
-            g.
-            """;
-
-        var reply = AvsService().Analyze(text, text.Length, [crop]);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "Crop");
-    }
-
-    [Fact]
-    public void Analyze_TrailingHeaderContinuation_KeepsClip()
-    {
-        var crop = new Symbol("Crop", ["clip", "int [left]"]);
-        var width = new Symbol("Width", ["clip"]);
-        const string text = """
-            function Foo(clip clp, \
-                int "n")
-            {
-                clp = Default(clp, last)
-                clp.
-            """;
-
-        var reply = AvsService().Analyze(text, text.Length, [crop, width]);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "Crop");
     }
 
     [Fact]
@@ -227,44 +230,11 @@ public class AviSynthLanguageTests
         {
             inner = "Default(" + inner + ", last)";
         }
-
         var text = "x = " + inner + "\n";
 
         var bindings = new AviSynthLanguage().Bind(text, [], CancellationToken.None);
 
         Assert.True(bindings.Names.ContainsKey("x"));
-    }
-
-    [Fact]
-    public void Analyze_LeadingHeaderContinuation_KeepsClip()
-    {
-        var crop = new Symbol("Crop", ["clip", "int [left]"]);
-        const string text = """
-            function Foo(clip C,
-            \ int "n")
-            {
-                C.
-            """;
-
-        var reply = AvsService().Analyze(text, text.Length, [crop]);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "Crop");
-    }
-
-    [Fact]
-    public void Analyze_AssignedWidthProperty_DoesNotOfferClipFilters()
-    {
-        var crop = new Symbol("Crop", ["clip", "int [left]"]);
-        var width = new Symbol("Width", ["clip"]);
-        const string text = """
-            function Foo(clip C) {
-                n = C.Width
-                n.
-            """;
-
-        var reply = AvsService().Analyze(text, text.Length, [crop, width]);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "Crop");
     }
 
     [Fact]
@@ -277,75 +247,6 @@ public class AviSynthLanguageTests
         var insight = AvsService().Analyze(text, text.Length, [foo, crop]).Insight;
 
         Assert.Null(insight);
-    }
-
-    [Fact]
-    public void Analyze_HeaderWithoutBrace_DoesNotCaptureNextFunction()
-    {
-        var crop = new Symbol("Crop", ["clip", "int [left]"]);
-        const string text = """
-            function Foo(clip C)
-            function Bar(clip D) {
-                D.
-            """;
-
-        var reply = AvsService().Analyze(text, text.Length, [crop]);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "Crop");
-    }
-
-    [Fact]
-    public void Analyze_HeaderWithoutBrace_DoesNotLeakParameter()
-    {
-        var crop = new Symbol("Crop", ["clip", "int [left]"]);
-        const string text = """
-            function Foo(clip C)
-            function Bar(clip D) {
-                return D
-            }
-            C.
-            """;
-
-        var reply = AvsService().Analyze(text, text.Length, [crop]);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "Crop");
-    }
-
-    [Fact]
-    public void Analyze_ContinuedAssignment_KeepsClipType()
-    {
-        var crop = new Symbol("Crop", ["clip", "int [left]", "int [top]"]);
-        const string text = """
-            src = last.Crop(0, 0, \
-            2, 2)
-            src.
-            """;
-
-        var reply = AvsService().Analyze(text, text.Length, [crop]);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "Crop");
-    }
-
-    [Fact]
-    public void Analyze_TernaryAssignment_KeepsClipType()
-    {
-        var crop = new Symbol("Crop", ["clip", "int [left]", "int [top]"]);
-        const string text = "src = true ? last : last.Crop(0, 0, 2, 2)\nsrc.";
-
-        var reply = AvsService().Analyze(text, text.Length, [crop]);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "Crop");
-    }
-
-    [Fact]
-    public void Analyze_ParenthesizedTernary_KeepsClipType()
-    {
-        var crop = new Symbol("Crop", ["clip", "int [left]", "int [top]"]);
-        const string text = "src = (FrameDouble ? Interleave(last, last) : last)\nsrc.";
-
-        var reply = AvsService().Analyze(text, text.Length, [crop]);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "Crop");
     }
 
     [Fact]
@@ -429,66 +330,23 @@ public class AviSynthLanguageTests
         Assert.Contains("amount", insight.Overloads[0].Signature);
     }
 
-    [Fact]
-    public void Analyze_AssignmentAfterString_StillBindsClip()
+    [Theory]
+    [InlineData("""
+        function Broken(clip c,
+        function Good(clip c) {
+            return c
+        }
+        Good(
+        """, TestDisplayName = "Insight_UnclosedAviSynthHeader_DoesNotHideLaterCall")]
+    [InlineData("""
+        function Broken(clip c,
+        FUNCTION Good(clip c) {
+            return c
+        }
+        Good(
+        """, TestDisplayName = "Insight_UnclosedUppercaseHeader_DoesNotHideLaterCall")]
+    public void Insight_UnclosedHeader_DoesNotHideLaterCall(string text)
     {
-        var crop = new Symbol("Crop", ["clip", "int [left]"]);
-        var blank = new Symbol("BlankClip", ["int [width]"]);
-        const string text = """
-            path = "movie.mkv"
-            clip = BlankClip()
-            clip.
-            """;
-
-        var reply = AvsService().Analyze(text, text.Length, [crop, blank]);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "Crop");
-    }
-
-    [Fact]
-    public void Analyze_AssignmentAfterUnfinishedString_StillBindsClip()
-    {
-        var crop = new Symbol("Crop", ["clip", "int [left]"]);
-        var blank = new Symbol("BlankClip", ["int [width]"]);
-        const string text = """
-            path =
-            clip = BlankClip()
-            clip.
-            """;
-
-        var reply = AvsService().Analyze(text, text.Length, [crop, blank]);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "Crop");
-    }
-
-    [Fact]
-    public void Insight_UnclosedAviSynthHeader_DoesNotHideLaterCall()
-    {
-        const string text = """
-            function Broken(clip c,
-            function Good(clip c) {
-                return c
-            }
-            Good(
-            """;
-
-        var insight = AvsService().Analyze(text, text.Length, []).Insight;
-
-        Assert.NotNull(insight);
-        Assert.Equal("Good", insight.Overloads[0].Name);
-    }
-
-    [Fact]
-    public void Insight_UnclosedUppercaseHeader_DoesNotHideLaterCall()
-    {
-        const string text = """
-            function Broken(clip c,
-            FUNCTION Good(clip c) {
-                return c
-            }
-            Good(
-            """;
-
         var insight = AvsService().Analyze(text, text.Length, []).Insight;
 
         Assert.NotNull(insight);
@@ -526,34 +384,6 @@ public class AviSynthLanguageTests
 
         Assert.NotNull(hover);
         Assert.Equal(width.Signature, hover.Text);
-    }
-
-    [Fact]
-    public void Analyze_AssignmentAfterOpeningBrace_Binds()
-    {
-        var crop = new Symbol("Crop", ["clip", "int [left]"]);
-        const string text = """
-            function F(clip c) { source = c
-            source.
-            """;
-
-        var reply = AvsService().Analyze(text, text.Length, [crop]);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "Crop");
-    }
-
-    [Fact]
-    public void Analyze_SameLineClosingBrace_DoesNotCaptureAssignment()
-    {
-        var crop = new Symbol("Crop", ["clip", "int [left]"]);
-        const string text = """
-            function F(clip c) { global source = c }
-            source.
-            """;
-
-        var reply = AvsService().Analyze(text, text.Length, [crop]);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "Crop");
     }
 
     [Fact]
@@ -599,6 +429,34 @@ public class AviSynthLanguageTests
         Assert.Contains(reply.Items, x => x.InsertionText == "Filter");
     }
 
+    [Theory]
+    [InlineData("clip c", true)]
+    [InlineData("val v", true)]
+    [InlineData("clipCount", true)]
+    [InlineData("clip_array items", true)]
+    [InlineData("int n", false)]
+    [InlineData("int_array items", false)]
+    public void Insight_BoundOverloads_RequiresCompatibleReceiver(string firstParameter, bool available)
+    {
+        const string text = "last.Filter(";
+        var catalog = new Symbol[] { new("Filter", [firstParameter, "int amount"]) };
+
+        var reply = AvsService().Analyze(text, text.Length, catalog);
+
+        Assert.Equal(available, reply.Insight != null);
+    }
+
+    [Fact]
+    public void Insight_UntypedClipPrefixedName_BindsExplicitFirstArgument()
+    {
+        const string text = "Filter(42,";
+        var catalog = new Symbol[] { new("Filter", ["clipCount", "int amount"]) };
+
+        var reply = AvsService().Analyze(text, text.Length, catalog);
+
+        Assert.Equal(1, reply.Insight!.ActiveParameter);
+    }
+
     [Fact]
     public void Analyze_FunctionScope_KeepsScriptOverloads()
     {
@@ -628,44 +486,19 @@ public class AviSynthLanguageTests
         Assert.Null(result.Insight);
     }
 
-    [Fact]
-    public void Insight_MismatchedDelimiter_ClosesCall()
+    [Theory]
+    [InlineData("Crop([0),\n", TestDisplayName = "Insight_MismatchedDelimiter_ClosesCall")]
+    [InlineData("""
+        Crop([0)
+        x = 1
+        """, TestDisplayName = "Insight_MismatchedDelimiter_AllowsLaterStatement")]
+    public void Insight_MismatchedDelimiter_LeavesCall(string text)
     {
         var crop = new Symbol("Crop", ["clip", "int [left]", "int [top]"]);
-        const string text = "Crop([0),\n";
 
         var reply = AvsService().Analyze(text, text.Length, [crop]);
 
         Assert.Null(reply.Insight);
-    }
-
-    [Fact]
-    public void Insight_MismatchedDelimiter_AllowsLaterStatement()
-    {
-        var crop = new Symbol("Crop", ["clip", "int [left]", "int [top]"]);
-        const string text = """
-            Crop([0)
-            x = 1
-            """;
-
-        var reply = AvsService().Analyze(text, text.Length, [crop]);
-
-        Assert.Null(reply.Insight);
-    }
-
-    [Fact]
-    public void Analyze_IndexedWidth_DoesNotKeepClipType()
-    {
-        var crop = new Symbol("Crop", ["clip", "int [left]"]);
-        const string text = """
-            source = BlankClip()
-            result = source.Width[0]
-            result.
-            """;
-
-        var reply = AvsService().Analyze(text, text.Length, [crop]);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "Crop");
     }
 
     [Fact]

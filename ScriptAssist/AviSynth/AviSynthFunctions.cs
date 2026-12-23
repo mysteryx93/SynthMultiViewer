@@ -5,33 +5,11 @@ namespace HanumanInstitute.ScriptAssist.AviSynth;
 /// <summary>
 /// Parses AviSynth <c>function Name(...)</c> headers from script text.
 /// </summary>
-public static class AviSynthFunctions
+internal static class AviSynthFunctions
 {
     /// <summary>
-    /// Returns declared functions; comments are ignored.
+    /// Returns declared functions with header offsets from a file's aligned source views.
     /// </summary>
-    public static IReadOnlyList<Symbol> Parse(string text, LexerOptions lexer, CancellationToken token = default)
-    {
-        var spans = new List<Symbol>();
-        foreach (var span in Spans(text, lexer, token))
-        {
-            spans.Add(span.Symbol);
-        }
-
-        return spans;
-    }
-
-    /// <summary>
-    /// Returns declared functions with header offsets; comments and line continuations are ignored.
-    /// </summary>
-    internal static IReadOnlyList<AviSynthFunctionSpan> Spans(string text, LexerOptions lexer,
-        CancellationToken token = default)
-    {
-        var clean = AviSynthPatterns.Clean(text, lexer, token: token);
-        var quoted = AviSynthPatterns.Clean(text, lexer, maskStrings: false, token: token);
-        return Spans(clean, quoted, token);
-    }
-
     internal static IReadOnlyList<AviSynthFunctionSpan> Spans(string clean, string quoted,
         CancellationToken token = default)
     {
@@ -43,12 +21,7 @@ public static class AviSynthFunctions
             var match = matches[i];
             var open = match.Index + match.Length - 1;
             var limit = i + 1 < matches.Count ? matches[i + 1].Index : clean.Length;
-            var close = FunctionHeaders.MatchingClose(clean, open, limit, token);
-            if (close < 0)
-            {
-                close = -1;
-            }
-
+            var close = FunctionHeaders.Matching(clean, open, limit, token);
             var end = close < 0 ? limit : close;
             if (end <= open)
             {
@@ -56,7 +29,8 @@ public static class AviSynthFunctions
             }
 
             var inside = AviSynthPatterns.Whitespace().Replace(quoted[(open + 1)..end], " ");
-            buffer.Add(new(new(match.Groups[1].Value, ParameterNames.Split(inside)),
+            var parameters = ParameterNames.Split(inside, python: false);
+            buffer.Add(new(new(match.Groups[1].Value, parameters),
                 match.Index, close < 0 ? Math.Max(open, end - 1) : close));
         }
 
@@ -64,235 +38,58 @@ public static class AviSynthFunctions
     }
 
     /// <summary>
-    /// Follows <c>Import</c> specifiers with <paramref name="read"/> and returns parsed functions.
+    /// Appends available imports and returns the files read for them, or null without an include source.
     /// </summary>
-    public static IReadOnlyList<Symbol> LoadImports(string text, string? documentPath, IIncludeSource? read,
-        LexerOptions lexer, CancellationToken token = default)
+    internal static IncludeSession<AviSynthInclude>? AddImports(IEnumerable<string> specifiers, string? documentPath, IIncludeSource? read,
+        List<Symbol> buffer, HashSet<string> visited, LexerOptions lexer, CancellationToken token,
+        IncludeCache<AviSynthInclude>? includes = null)
     {
-        var buffer = new List<Symbol>();
-        AddImports(text, documentPath, read, buffer, new(StringComparer.Ordinal), lexer, token);
-        return buffer;
+        if (read == null)
+        {
+            return null;
+        }
+
+        var session = new IncludeSession<AviSynthInclude>(includes, read, lexer, token);
+        foreach (var specifier in specifiers)
+        {
+            LoadSpecifier(specifier, documentPath, buffer, visited, session);
+        }
+
+        return session;
     }
 
+    // Appends local overloads before dependencies, once per resolved file.
+    private static void LoadSpecifier(string specifier, string? fromPath, List<Symbol> buffer,
+        HashSet<string> visited, IncludeSession<AviSynthInclude> includes)
+    {
+        if (!includes.TryDepth())
+        {
+            return;
+        }
+
+        try
+        {
+            if (!includes.TryResolve(specifier, fromPath, out var path, out var entry) || !visited.Add(path))
+            {
+                return;
+            }
+
+            buffer.AddRange(entry.Members);
+            foreach (var import in entry.Imports)
+            {
+                LoadSpecifier(import, path, buffer, visited, includes);
+            }
+        }
+        finally
+        {
+            includes.LeaveDepth();
+        }
+    }
 
     /// <summary>
-    /// Follows <c>Import</c> specifiers with <paramref name="read"/> and appends parsed functions.
+    /// Enumerates import specifiers from an AviSynth file's aligned source views.
     /// </summary>
-    public static void AddImports(string text, string? documentPath, IIncludeSource? read, List<Symbol> buffer,
-        HashSet<string> visited, LexerOptions lexer, CancellationToken token) =>
-        AddImports(text, documentPath, read, buffer, visited, lexer, token, new IncludeCache());
-
-    internal static void AddImports(string text, string? documentPath, IIncludeSource? read, List<Symbol> buffer,
-        HashSet<string> visited, LexerOptions lexer, CancellationToken token, IncludeCache? includes) =>
-        AddImports(text, documentPath, read, buffer, visited, lexer, token, new IncludeSession(includes));
-
-    internal static void AddImports(string clean, string quoted, string? documentPath, IIncludeSource? read,
-        List<Symbol> buffer, HashSet<string> visited, LexerOptions lexer, CancellationToken token,
-        IncludeCache? includes)
-    {
-        if (read == null)
-        {
-            return;
-        }
-
-        var ensuring = new HashSet<string>(StringComparer.Ordinal);
-        var session = new IncludeSession(includes);
-        foreach (var specifier in ImportSpecifiers(clean, quoted, token))
-        {
-            LoadSpecifier(specifier, documentPath, read, buffer, visited, ensuring, lexer, token, session);
-        }
-
-        session.Finish(documentPath);
-    }
-
-    private static void AddImports(string text, string? documentPath, IIncludeSource? read, List<Symbol> buffer,
-        HashSet<string> visited, LexerOptions lexer, CancellationToken token, IncludeSession includes)
-    {
-        if (read == null)
-        {
-            return;
-        }
-
-        var ensuring = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var specifier in ImportSpecifiers(text, lexer, token))
-        {
-            LoadSpecifier(specifier, documentPath, read, buffer, visited, ensuring, lexer, token, includes);
-        }
-
-        includes.Finish(documentPath);
-    }
-
-    private static void LoadSpecifier(string specifier, string? fromPath, IIncludeSource read, List<Symbol> buffer,
-        HashSet<string> visited, HashSet<string> ensuring, LexerOptions lexer, CancellationToken token,
-        IncludeSession includes)
-    {
-        token.ThrowIfCancellationRequested();
-        if (includes.TryPath(specifier, fromPath, out var path) &&
-            (path == null || EntryComplete(path, includes, token)))
-        {
-            if (path != null)
-            {
-                Expand(path, buffer, visited, includes);
-            }
-
-            return;
-        }
-
-        if (!includes.TryImport())
-        {
-            return;
-        }
-
-        var file = read.Read(specifier, fromPath);
-        if (file == null)
-        {
-            includes.SetPath(specifier, fromPath, null);
-            return;
-        }
-
-        EnsureCached(file.Value.Path, file.Value.Text, file.Value.Path, read, ensuring, lexer, token, includes, 0);
-        includes.SetPath(specifier, fromPath, file.Value.Path);
-        Expand(file.Value.Path, buffer, visited, includes);
-    }
-
-    private static void EnsureCached(string path, string text, string fromPath, IIncludeSource read,
-        HashSet<string> ensuring, LexerOptions lexer, CancellationToken token, IncludeSession includes,
-        int depth)
-    {
-        if (EntryComplete(path, includes, token) || !ensuring.Add(path))
-        {
-            return;
-        }
-
-        if (depth >= IncludeCache.ImportDepthLimit)
-        {
-            return;
-        }
-
-        token.ThrowIfCancellationRequested();
-        var clean = AviSynthPatterns.Clean(text, lexer, token: token);
-        var quoted = AviSynthPatterns.Clean(text, lexer, maskStrings: false, token: token);
-        var own = new List<Symbol>();
-        foreach (var span in Spans(clean, quoted, token))
-        {
-            own.Add(span.Symbol);
-        }
-
-        var deps = new List<string>();
-        foreach (var specifier in ImportSpecifiers(clean, quoted, token))
-        {
-            token.ThrowIfCancellationRequested();
-            if (includes.TryPath(specifier, fromPath, out var depPath) &&
-                (depPath == null || EntryComplete(depPath, includes, token)))
-            {
-                if (depPath != null)
-                {
-                    deps.Add(depPath);
-                }
-
-                continue;
-            }
-
-            if (!includes.TryImport())
-            {
-                break;
-            }
-
-            var file = read.Read(specifier, fromPath);
-            if (file == null)
-            {
-                includes.SetPath(specifier, fromPath, null);
-                continue;
-            }
-
-            EnsureCached(file.Value.Path, file.Value.Text, file.Value.Path, read, ensuring, lexer, token, includes,
-                depth + 1);
-            includes.SetPath(specifier, fromPath, file.Value.Path);
-            deps.Add(file.Value.Path);
-        }
-
-        if (!includes.Limited)
-        {
-            includes.SetEntry(path, new(own, deps));
-        }
-    }
-
-    private static bool EntryComplete(string path, IncludeSession includes, CancellationToken token)
-    {
-        token.ThrowIfCancellationRequested();
-        if (includes.Complete.Contains(path))
-        {
-            return true;
-        }
-
-        var walking = new HashSet<string>(StringComparer.Ordinal);
-        if (!WalkComplete(path, includes, walking, token, 0))
-        {
-            return false;
-        }
-
-        foreach (var item in walking)
-        {
-            includes.Complete.Add(item);
-        }
-
-        return true;
-    }
-
-    private static bool WalkComplete(string path, IncludeSession includes, HashSet<string> walking,
-        CancellationToken token, int depth)
-    {
-        token.ThrowIfCancellationRequested();
-        if (depth >= IncludeCache.ImportDepthLimit)
-        {
-            return false;
-        }
-
-        if (includes.Complete.Contains(path) || !walking.Add(path))
-        {
-            return true;
-        }
-
-        if (!includes.TryEntry(path, out var entry))
-        {
-            return false;
-        }
-
-        foreach (var dep in entry.Dependencies)
-        {
-            if (!WalkComplete(dep, includes, walking, token, depth + 1))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static void Expand(string path, List<Symbol> buffer, HashSet<string> visited, IncludeSession includes,
-        int depth = 0)
-    {
-        if (depth >= IncludeCache.ImportDepthLimit || !visited.Add(path) ||
-            !includes.TryEntry(path, out var entry))
-        {
-            return;
-        }
-
-        buffer.AddRange(entry.Members);
-        foreach (var dep in entry.Dependencies)
-        {
-            Expand(dep, buffer, visited, includes, depth + 1);
-        }
-    }
-
-    private static IEnumerable<string> ImportSpecifiers(string text, LexerOptions lexer, CancellationToken token)
-    {
-        var quoted = AviSynthPatterns.Clean(text, lexer, maskStrings: false, token: token);
-        var clean = AviSynthPatterns.Clean(text, lexer, token: token);
-        return ImportSpecifiers(clean, quoted, token);
-    }
-
-    private static IEnumerable<string> ImportSpecifiers(string clean, string quoted, CancellationToken token)
+    internal static IEnumerable<string> ImportSpecifiers(string clean, string quoted, CancellationToken token)
     {
         foreach (Match match in AviSynthPatterns.Import().Matches(quoted))
         {
@@ -324,7 +121,7 @@ public static class AviSynthFunctions
             result.AddRange(EnrichGroup(nativeGroup, parsedGroup));
         }
 
-        foreach (var group in parsed.GroupBy(symbol => symbol.Name, StringComparer.OrdinalIgnoreCase))
+        foreach (var group in parsedLookup)
         {
             if (seen.Add(group.Key))
             {
@@ -342,8 +139,8 @@ public static class AviSynthFunctions
             return nativeGroup;
         }
 
-        if (nativeGroup.Count == 1 && parsedGroup.Count == 1 && NamedCount(nativeGroup[0]) == 0 &&
-            NamedCount(parsedGroup[0]) > 0 && IsIncompletePrefix(nativeGroup[0], parsedGroup[0]))
+        if (nativeGroup.Count == 1 && parsedGroup.Count == 1 && !HasNamedParameter(nativeGroup[0]) &&
+            HasNamedParameter(parsedGroup[0]) && MatchingTypes(nativeGroup[0], parsedGroup[0], prefix: true))
         {
             return parsedGroup;
         }
@@ -353,12 +150,12 @@ public static class AviSynthFunctions
         foreach (var nativeSymbol in nativeGroup)
         {
             var match = -1;
-            if (NamedCount(nativeSymbol) == 0)
+            if (!HasNamedParameter(nativeSymbol))
             {
                 for (var i = 0; i < parsedGroup.Count; i++)
                 {
-                    if (used.Contains(i) || NamedCount(parsedGroup[i]) == 0 ||
-                        !SameShape(nativeSymbol, parsedGroup[i]))
+                    if (used.Contains(i) || !HasNamedParameter(parsedGroup[i]) ||
+                        !MatchingTypes(nativeSymbol, parsedGroup[i]))
                     {
                         continue;
                     }
@@ -382,11 +179,12 @@ public static class AviSynthFunctions
         return enriched;
     }
 
-    private static bool IsIncompletePrefix(Symbol native, Symbol parsed)
+    // Compares the shared parameter prefix while retaining native repetition markers.
+    private static bool MatchingTypes(Symbol native, Symbol parsed, bool prefix = false)
     {
         var a = native.Parameters ?? [];
         var b = parsed.Parameters ?? [];
-        if (a.Length == 0 || a.Length >= b.Length)
+        if (prefix ? a.Length == 0 || a.Length >= b.Length : a.Length != b.Length)
         {
             return false;
         }
@@ -402,60 +200,28 @@ public static class AviSynthFunctions
         return true;
     }
 
-    private static bool SameShape(Symbol left, Symbol right)
+    // Reads a type even when the optional name immediately follows it.
+    private static ReadOnlySpan<char> TypeKey(string parameter)
     {
-        var a = left.Parameters ?? [];
-        var b = right.Parameters ?? [];
-        if (a.Length != b.Length)
+        var type = ParameterNames.AviSynthTypeWord(parameter, includeRepeat: true);
+        var word = type.Length > 0 && type[^1] is '*' or '+' ? type[..^1] : type;
+        if (AviSynthTypes.IsTypeName(word))
         {
-            return false;
+            return type;
         }
 
-        for (var i = 0; i < a.Length; i++)
+        var text = parameter.AsSpan().TrimStart();
+        var end = 0;
+        while (end < text.Length && !char.IsWhiteSpace(text[end]))
         {
-            if (!TypeKey(a[i]).Equals(TypeKey(b[i]), StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
+            end++;
         }
 
-        return true;
+        return text[..end];
     }
 
-    private static string TypeKey(string parameter)
-    {
-        var text = parameter.Trim();
-        var parts = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length == 0)
-        {
-            return "";
-        }
-
-        return parts[0];
-    }
-
-    private static int NamedCount(Symbol symbol)
-    {
-        if (symbol.Parameters == null)
-        {
-            return 0;
-        }
-
-        var count = 0;
-        foreach (var parameter in symbol.Parameters)
-        {
-            var name = ParameterNames.OfAviSynth(parameter);
-            if (name != null && !parameter.Trim().Equals(name, StringComparison.OrdinalIgnoreCase))
-            {
-                count++;
-            }
-        }
-
-        return count;
-    }
+    // User headers can fill missing names in the corresponding native overload.
+    private static bool HasNamedParameter(Symbol symbol) =>
+        symbol.Parameters?.Any(static parameter => ParameterNames.OfAviSynth(parameter) is { } name &&
+            !parameter.Trim().Equals(name, StringComparison.OrdinalIgnoreCase)) == true;
 }
-
-/// <summary>
-/// A parsed <c>function</c> header and the offset of its closing <c>)</c>.
-/// </summary>
-internal readonly record struct AviSynthFunctionSpan(Symbol Symbol, int Start, int ParenClose);

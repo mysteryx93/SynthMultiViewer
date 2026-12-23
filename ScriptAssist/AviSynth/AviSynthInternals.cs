@@ -3,7 +3,7 @@ namespace HanumanInstitute.ScriptAssist.AviSynth;
 /// <summary>
 /// AviSynth functions whose return is not a clip.
 /// </summary>
-public static class AviSynthInternals
+internal static class AviSynthInternals
 {
     private static readonly Dictionary<string, TypeRef> Table = new(StringComparer.OrdinalIgnoreCase)
     {

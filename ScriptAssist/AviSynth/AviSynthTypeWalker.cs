@@ -6,18 +6,12 @@ namespace HanumanInstitute.ScriptAssist.AviSynth;
 internal static class AviSynthTypeWalker
 {
     /// <summary>
-    /// Types <paramref name="segments"/> left to right.
+    /// Types a nonempty expression path from left to right.
     /// </summary>
-    public static TypeRef TypeOf(IReadOnlyList<PathSegment> segments, DocumentBindings bindings, IReadOnlyList<Symbol> catalog)
+    public static TypeRef TypeOf(IReadOnlyList<PathSegment> segments, BindingVisibility names)
     {
-        if (segments.Count == 0)
-        {
-            return TypeRef.Root;
-        }
-
-        _ = catalog;
         var first = segments[0];
-        var current = Resolve(first.Name, bindings);
+        var current = Resolve(first.Name, names);
         if (first.Kind == PathSegmentKind.Call)
         {
             current = AviSynthInternals.ReturnOf(first.Name);
@@ -57,15 +51,8 @@ internal static class AviSynthTypeWalker
         return current;
     }
 
-    private static TypeRef Resolve(string name, DocumentBindings bindings)
-    {
-        if (name.Equals("last", StringComparison.OrdinalIgnoreCase))
-        {
-            return AviSynthTypes.Clip;
-        }
-
-        return bindings.Names.TryGetValue(name, out var type) ? type : TypeRef.Unknown;
-    }
+    private static TypeRef Resolve(string name, BindingVisibility names) =>
+        names.TryName(name, out var type) ? type : TypeRef.Unknown;
 
     private static TypeRef Index(TypeRef current) =>
         current == AviSynthTypes.Clip ? AviSynthTypes.Clip : TypeRef.Unknown;

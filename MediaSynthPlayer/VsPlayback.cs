@@ -7,7 +7,7 @@ namespace HanumanInstitute.MediaSynthUI;
 /// <summary>
 /// Plays VapourSynth output through the host frame bitmap.
 /// </summary>
-internal sealed class VsPlayback : ISynthPlayback
+internal class VsPlayback : ISynthPlayback
 {
     private readonly ISynthPlayerSink _sink;
     private readonly Lock _gate;

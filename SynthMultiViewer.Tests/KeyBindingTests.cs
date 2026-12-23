@@ -5,6 +5,7 @@ using Avalonia.VisualTree;
 using HanumanInstitute.MvvmDialogs;
 using HanumanInstitute.MvvmDialogs.FileSystem;
 using HanumanInstitute.ScriptAssist;
+using HanumanInstitute.ScriptAssist.Tests;
 using HanumanInstitute.ScriptAssist.VapourSynth;
 using HanumanInstitute.SynthMultiViewer.Controls;
 using HanumanInstitute.SynthMultiViewer.Views;
@@ -307,18 +308,11 @@ public class KeyBindingTests : ViewerTestsBase
         editor.Text = "core.std.Cr";
         editor.CaretOffset = editor.Text.Length;
         _ui.Press(window, Key.Space, RawInputModifiers.Control);
-        await Task.Delay(80, TestContext.Current.CancellationToken);
-        Dispatcher.UIThread.RunJobs();
+        await _ui.WaitForAsync(() => editor.Completion != null);
         var completion = editor.Completion;
         _ui.Press(window, Key.Escape);
         Dispatcher.UIThread.RunJobs();
         var dismissed = editor.DisplayedReply;
-        editor.Text = "core.std.Crop(";
-        editor.CaretOffset = editor.Text.Length;
-        _ui.Press(window, Key.Space, RawInputModifiers.Control | RawInputModifiers.Shift);
-        await Task.Delay(80, TestContext.Current.CancellationToken);
-        Dispatcher.UIThread.RunJobs();
-        var insight = editor.DisplayedReply?.Insight;
         _ui.Press(window, Key.R, RawInputModifiers.Control | RawInputModifiers.Shift);
         Dispatcher.UIThread.RunJobs();
         var refreshCount = factory.RefreshCount;
@@ -351,33 +345,26 @@ public class KeyBindingTests : ViewerTestsBase
         Assert.True(searchClosed);
         Assert.NotNull(completion);
         Assert.Null(dismissed);
-        Assert.NotNull(insight);
         Assert.Equal(1, refreshCount);
     }
 
-    private sealed class CountingFactory : IScriptLanguageFactory
+    private class CountingFactory : IScriptLanguageFactory
     {
         public int RefreshCount { get; private set; }
         public bool IsEnabled { get; set; } = true;
-        private readonly ILanguageService _service;
+        private readonly LanguageService _service = new(new VapourSynthLanguage(), new CatalogCache(new FakeSymbolSource(
+            new Symbol("core.std.Crop", ["clip:vnode", "left:int:opt"], ReturnType: "clip:vnode"))));
 
-        public CountingFactory()
-        {
-            var source = new Mock<ISymbolSource>();
-            source.Setup(s => s.Enumerate()).Returns(
-            [
-                new Symbol("core.std.Crop", ["clip:vnode", "left:int:opt"], ReturnType: "clip:vnode")
-            ]);
-            _service = new LanguageService(new VapourSynthLanguage(), new CatalogCache(source.Object));
-        }
-
-        public ILanguageService? Create(string language) => IsEnabled ? _service : null;
-        public void Configure(string language, string catalogKey) { }
+        public ILanguageService? Create(ScriptLanguage language) => IsEnabled ? _service : null;
+        public void Configure(ScriptLanguage language, string catalogKey) { }
         public void Refresh() => RefreshCount++;
-        public Task<IReadOnlyList<BrowseGroup>> BrowseAsync(string language, string text,
-            CancellationToken cancellationToken, string? documentPath = null,
-            IReadOnlyList<string>? extraPackages = null) =>
-            _service.BrowseAsync(text, cancellationToken, documentPath, extraPackages);
+        public Task<IReadOnlyList<BrowseGroup>> BrowseAsync(ScriptLanguage language, string text,
+            CancellationToken cancellationToken, string? documentPath = null) =>
+            _service.BrowseAsync(text, cancellationToken, documentPath);
+
+        public Task<InsertionPlan?> PlanInsertAsync(ScriptLanguage language, BrowseFunction function, string text,
+            int caret, CancellationToken cancellationToken, string? documentPath = null) =>
+            _service.PlanInsertAsync(function, text, caret, cancellationToken, documentPath);
     }
 
 }

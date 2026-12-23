@@ -5,7 +5,7 @@ namespace HanumanInstitute.ScriptAssist;
 /// <summary>
 /// Position-preserving code and whether the buffer ends inside a comment or string.
 /// </summary>
-internal sealed record LexedBuffer(string Code, bool InLiteral)
+internal record LexedBuffer(string Code, bool InLiteral)
 {
     /// <summary>
     /// Gets whether caret offset <paramref name="caret"/> sits inside a comment or string.
@@ -19,6 +19,11 @@ internal sealed record LexedBuffer(string Code, bool InLiteral)
 
         return InLiteral && caret >= Code.Length;
     }
+
+    /// <summary>
+    /// Gets whether an open string extends to the end of the buffer.
+    /// </summary>
+    internal bool UnclosedString { get; init; }
 
     internal BitArray? LiteralAt { get; init; }
 

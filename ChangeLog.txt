@@ -2,6 +2,7 @@ VapourSynth Multi-Viewer Change Log
 
 v1.5.1 (2026-11-14)
 - Reviewed AviSynthApi and VapourSynthApi implementations (to publish as stand-alone packages)
+- Refactored ScriptAssist to clean up the code and fix many edge cases
 
 v1.5 (2026-11-10)
 - Added Encode and Benchmark

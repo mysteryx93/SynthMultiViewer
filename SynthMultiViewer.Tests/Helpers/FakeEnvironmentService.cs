@@ -4,7 +4,7 @@ namespace HanumanInstitute.SynthMultiViewer.Tests;
 /// <summary>
 /// Supplies predictable command-line, version, and clock values.
 /// </summary>
-internal sealed class FakeEnvironmentService(IReadOnlyList<string>? arguments = null) : IEnvironmentService
+internal class FakeEnvironmentService(IReadOnlyList<string>? arguments = null) : IEnvironmentService
 {
     public IReadOnlyList<string> CommandLineArguments { get; set; } = arguments ?? ["viewer"];
     public Version AppVersion { get; set; } = new(1, 2, 3);

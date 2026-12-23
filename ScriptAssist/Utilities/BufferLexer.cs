@@ -15,10 +15,56 @@ internal static partial class BufferLexer
         char.GetUnicodeCategory(c) is UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark;
 
     /// <summary>
-    /// Blanks comments and optionally strings while preserving original document offsets.
+    /// Gets whether a character can begin an identifier in the editor.
     /// </summary>
-    public static LexedBuffer Mask(string text, LexerOptions options, bool maskStrings = true,
-        CancellationToken token = default, bool trackLiterals = true)
+    public static bool IsIdentifierStart(char c) => IsIdentifier(c) && !char.IsDigit(c);
+
+    /// <summary>
+    /// Gets the length of the identifier starting at the beginning of this span.
+    /// </summary>
+    public static int ReadIdentifier(ReadOnlySpan<char> text)
+    {
+        if (text.IsEmpty || !IsIdentifierStart(text[0]))
+        {
+            return 0;
+        }
+
+        var i = 1;
+        while (i < text.Length && IsIdentifier(text[i]))
+        {
+            i++;
+        }
+
+        return i;
+    }
+
+    /// <summary>
+    /// Gets whether the span contains exactly one identifier.
+    /// </summary>
+    public static bool IsIdentifierToken(ReadOnlySpan<char> text) =>
+        !text.IsEmpty && ReadIdentifier(text) == text.Length;
+
+    /// <summary>
+    /// Blanks comments and strings while preserving original document offsets.
+    /// </summary>
+    public static LexedBuffer Mask(string text, LexerOptions options,
+        CancellationToken token = default, bool trackLiterals = true) =>
+        Scan(text, options, token, trackLiterals, maskStringNewlines: false, keepQuoted: false, out _);
+
+    /// <summary>
+    /// Builds a masked buffer and a comment-free view with strings preserved in one scan.
+    /// </summary>
+    public static (LexedBuffer Masked, string Quoted) MaskViews(string text, LexerOptions options,
+        CancellationToken token = default, bool trackLiterals = true, bool maskStringNewlines = false)
+    {
+        var masked = Scan(text, options, token, trackLiterals, maskStringNewlines,
+            keepQuoted: true, out var quoted);
+        return (masked, quoted);
+    }
+
+    // Applies comment and continuation edits to both views and string edits only to the masked view.
+    private static LexedBuffer Scan(string text, LexerOptions options, CancellationToken token,
+        bool trackLiterals, bool maskStringNewlines, bool keepQuoted, out string quoted)
     {
         if (options.BackslashLineContinuations)
         {
@@ -26,6 +72,7 @@ internal static partial class BufferLexer
         }
 
         var code = text.ToCharArray();
+        char[]? quotedCode = null;
         var quote = '\0';
         var triple = false;
         var line = false;
@@ -152,9 +199,11 @@ internal static partial class BufferLexer
             }
             else if (options.PythonLineContinuations && c == '\\' && TryPythonContinuation(text, i, out var last))
             {
-                for (var k = i; k <= last; k++)
+                var length = last - i + 1;
+                code.AsSpan(i, length).Fill(' ');
+                if (keepQuoted)
                 {
-                    code[k] = ' ';
+                    (quotedCode ??= text.ToCharArray()).AsSpan(i, length).Fill(' ');
                 }
 
                 i = last;
@@ -167,7 +216,8 @@ internal static partial class BufferLexer
             literal[text.Length] = inLiteral;
         }
 
-        return new(new(code), inLiteral) { LiteralAt = literal };
+        quoted = quotedCode == null ? text : new(quotedCode);
+        return new(new(code), inLiteral) { LiteralAt = literal, UnclosedString = quote != '\0' };
 
         void Consume()
         {
@@ -185,17 +235,23 @@ internal static partial class BufferLexer
 
         void HideString(int index)
         {
-            if (maskStrings)
+            if (maskStringNewlines || text[index] is not ('\r' or '\n'))
             {
-                Hide(index);
+                code[index] = ' ';
             }
         }
 
         void Hide(int index)
         {
-            if (code[index] != '\n' && code[index] != '\r')
+            if (text[index] is '\r' or '\n')
             {
-                code[index] = ' ';
+                return;
+            }
+
+            code[index] = ' ';
+            if (keepQuoted)
+            {
+                (quotedCode ??= text.ToCharArray())[index] = ' ';
             }
         }
     }

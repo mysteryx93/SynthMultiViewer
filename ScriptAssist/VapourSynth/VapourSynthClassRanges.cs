@@ -1,3 +1,5 @@
+using static HanumanInstitute.ScriptAssist.VapourSynth.VapourSynthBindingTargets;
+
 namespace HanumanInstitute.ScriptAssist.VapourSynth;
 
 /// <summary>
@@ -5,540 +7,177 @@ namespace HanumanInstitute.ScriptAssist.VapourSynth;
 /// </summary>
 internal static class VapourSynthClassRanges
 {
-    public static List<(int Start, int End)> ClassRanges(string clean, string quoted,
-        IReadOnlyList<StatementScanner.Span> statements)
+    /// <summary>
+    /// A class header with its base-list span and the body reached from its suite delimiter.
+    /// </summary>
+    internal readonly record struct ClassRange(string Name, Range Bases, int HeaderEnd, Block? Body);
+
+    /// <summary>
+    /// The inclusive scope end, first statement outside the suite, and indent of a multiline body.
+    /// </summary>
+    internal readonly record struct Block(int End, int Next, int? Indent);
+
+    /// <summary>
+    /// Reads class headers and suite boundaries by declaration offset.
+    /// </summary>
+    public static Dictionary<int, ClassRange> ClassRanges(string clean,
+        IReadOnlyList<StatementScanner.Span> statements, CancellationToken token)
     {
-        var ranges = new List<(int Start, int End)>();
+        var ranges = new Dictionary<int, ClassRange>();
         for (var i = 0; i < statements.Count; i++)
         {
+            token.ThrowIfCancellationRequested();
             var span = statements[i];
-            if (!TryClass(quoted, clean, span, out var headerEnd))
+            if (Keyword(clean, span.Start, span.End, "class") && ReadClass(clean, statements, i, token) is { } range)
             {
-                continue;
+                ranges.Add(span.Start, range);
             }
-
-            ranges.Add((span.Start, BlockEnd(clean, statements, i, span, headerEnd)));
         }
 
         return ranges;
     }
 
-    public static bool DirectlyInClass(int offset, IReadOnlyList<(int Start, int End)> classes,
-        BindingScope? inner)
+    /// <summary>
+    /// Gets whether the nearest enclosing function or class at the offset is a class.
+    /// </summary>
+    public static bool OwnedByClass(int offset, IReadOnlyDictionary<int, ClassRange> classes, BindingScope? function)
     {
-        foreach (var range in classes)
+        foreach (var (start, range) in classes)
         {
-            if (offset <= range.Start || offset > range.End)
+            if (offset > start && range.Body.HasValue && offset <= range.Body.Value.End &&
+                (function == null || start >= function.Start))
             {
-                continue;
+                return true;
             }
-
-            return inner == null || inner.Start <= range.Start;
         }
 
         return false;
     }
 
-    public static bool EnclosedByClass(BindingScope self, IReadOnlyList<(int Start, int End)> classes)
+    /// <summary>
+    /// Finds an inline or indented suite's end and the interval of statements it owns.
+    /// </summary>
+    public static Block ReadBlock(string text, IReadOnlyList<StatementScanner.Span> statements, int index, int headerEnd)
     {
-        var parent = self.Enclosing;
-        foreach (var range in classes)
-        {
-            if (self.Start <= range.Start || self.Start > range.End)
-            {
-                continue;
-            }
-
-            return parent == null || range.Start >= parent.Start;
-        }
-
-        return false;
-    }
-
-    public static int HeaderColon(string text, int parenClose)
-    {
-        var i = parenClose + 1;
-        while (i < text.Length && text[i] is ' ' or '\t')
-        {
-            i++;
-        }
-
-        if (i + 1 < text.Length && text[i] == '-' && text[i + 1] == '>')
-        {
-            i += 2;
-            while (i < text.Length && text[i] is not ':' and not '\n' and not '\r')
-            {
-                i++;
-            }
-        }
-
-        while (i < text.Length && text[i] is not ':' and not '\n' and not '\r')
-        {
-            i++;
-        }
-
-        return i < text.Length && text[i] == ':' ? i + 1 : parenClose + 1;
-    }
-
-    public static int BlockEnd(string text, IReadOnlyList<StatementScanner.Span> statements, int defIndex,
-        StatementScanner.Span def, int headerEnd)
-    {
+        var declaration = statements[index];
+        var next = index + 1;
         var i = headerEnd;
-        while (i < def.End && i < text.Length && text[i] is ' ' or '\t')
+        while (i < declaration.End && text[i] is ' ' or '\t')
         {
             i++;
         }
 
-        if (i < def.End && i < text.Length && text[i] is not '\n' and not '\r' and not '#')
+        var inline = i < declaration.End && text[i] is not '\n' and not '\r' ||
+            headerEnd > declaration.Start && text[headerEnd - 1] == ':' &&
+            next < statements.Count && LineStart(text, statements[next].Start) == LineStart(text, headerEnd);
+        if (inline)
         {
-            var line = LineStart(text, def.Start);
-            var end = def.End;
-            for (var n = defIndex + 1; n < statements.Count; n++)
+            var end = declaration.End;
+            while (next < statements.Count && LineStart(text, statements[next].Start) == LineStart(text, end))
             {
-                if (LineStart(text, statements[n].Start) != line)
-                {
-                    break;
-                }
-
-                end = statements[n].End;
+                end = statements[next++].End;
             }
 
-            return end;
+            return new(end, next, null);
         }
 
-        var defIndent = IndentAt(text, def.Start);
-        var bodyIndent = -1;
-        for (var n = defIndex + 1; n < statements.Count; n++)
+        var headerIndent = IndentAt(text, declaration.Start);
+        int? bodyIndent = null;
+        for (; next < statements.Count; next++)
         {
-            var statement = statements[n];
-            var indent = IndentAt(text, statement.Start);
-            if (bodyIndent < 0)
+            var start = LineStart(text, statements[next].Start);
+            var indent = LineIndent(text, start);
+            if (indent < (bodyIndent ?? headerIndent + 1))
             {
-                if (indent <= defIndent)
-                {
-                    var start = LineStart(text, statement.Start);
-                    return start == 0 ? headerEnd : start - 1;
-                }
-
-                bodyIndent = indent;
-                continue;
+                return new(start == 0 ? headerEnd : start - 1, next, bodyIndent);
             }
 
-            if (indent < bodyIndent)
-            {
-                var start = LineStart(text, statement.Start);
-                return start == 0 ? headerEnd : start - 1;
-            }
+            bodyIndent ??= indent;
         }
 
-        return text.Length;
+        return new(text.Length, next, bodyIndent);
     }
 
+    /// <summary>
+    /// Gets the indent of the physical line containing the offset.
+    /// </summary>
     public static int IndentAt(string text, int offset) => LineIndent(text, LineStart(text, offset));
 
-    public static Symbol ClassExport(string quoted, string clean, StatementScanner.Span span,
-        IReadOnlyList<(int Start, int End)> classes, IReadOnlyList<StatementScanner.Span> statements,
-        IReadOnlyList<BindingScope> scopes, string name)
+    /// <summary>
+    /// Exports an explicit constructor or the class and its supported declared members.
+    /// </summary>
+    public static Symbol ClassExport(string quoted, string clean, int index, ClassRange range,
+        IReadOnlyList<StatementScanner.Span> statements, IReadOnlyList<BindingScope?> innerAt)
     {
-        var parameters = ConstructorParameters(clean, span.Start, classes, statements, scopes);
-        if (parameters != null)
+        var name = range.Name;
+        if (range.Body.HasValue)
         {
-            return new(name, parameters);
-        }
-
-        if (IsDataclass(quoted, clean, span.Start, statements) ||
-            IsRecordTypeClass(quoted, span.Start, span.End))
-        {
-            return new(name, DataclassParameters(quoted, clean, span.Start, classes, statements) ?? []);
-        }
-
-        if (IsTypeNameClass(quoted, span.Start, span.End))
-        {
-            var members = TypeMembers(quoted, clean, span.Start, classes, statements);
-            if (members is { Length: > 0 })
+            var body = range.Body.Value;
+            var bases = range.Bases.Equals(default(Range)) ? [] :
+                BaseIdents(clean, range.Bases.Start.Value, range.Bases.End.Value);
+            var enumBase = bases.Any(IsEnumBase);
+            List<string>? members = enumBase || bases.Any(static name => name is "ABC" or "Protocol") ? [] : null;
+            if (members != null && !body.Indent.HasValue)
             {
-                var choices = string.Join(" | ", members);
-                var isEnum = IsEnumClass(quoted, span.Start, span.End, name);
-                var hint = isEnum ? "Enum: " + choices : choices;
-                return new(name, members, isEnum ? SymbolKind.Enum : SymbolKind.Namespace, ReturnType: hint);
-            }
-        }
-
-        var bases = TypeBases(quoted, span.Start, span.End);
-        return new(name, null, SymbolKind.Namespace,
-            ReturnType: bases.HasValue() ? "Class bases: " + bases : "Class");
-    }
-
-    public static string[]? ConstructorParameters(string clean, int classStart,
-        IReadOnlyList<(int Start, int End)> classes, IReadOnlyList<StatementScanner.Span> statements,
-        IReadOnlyList<BindingScope> scopes)
-    {
-        if (!TryClassRange(classStart, classes, out var classEnd, out var bodyIndent, statements, clean))
-        {
-            return null;
-        }
-
-        foreach (var scope in scopes)
-        {
-            if (scope.Name != "__init__" || scope.Start <= classStart || scope.Start > classEnd)
-            {
-                continue;
+                AddMembers(quoted, range.HeaderEnd, statements[index].End, members);
             }
 
-            if (IndentAt(clean, scope.Start) != bodyIndent)
+            for (var i = index + 1; i < body.Next; i++)
             {
-                continue;
-            }
-
-            return WithoutReceiver(scope.Parameters);
-        }
-
-        return null;
-    }
-
-    private static bool TryClassRange(int classStart, IReadOnlyList<(int Start, int End)> classes,
-        out int classEnd, out int bodyIndent, IReadOnlyList<StatementScanner.Span> statements, string clean)
-    {
-        classEnd = -1;
-        bodyIndent = -1;
-        foreach (var range in classes)
-        {
-            if (range.Start != classStart)
-            {
-                continue;
-            }
-
-            classEnd = range.End;
-            break;
-        }
-
-        if (classEnd < 0)
-        {
-            return false;
-        }
-
-        var classIndent = IndentAt(clean, classStart);
-        foreach (var span in statements)
-        {
-            if (span.Start <= classStart || span.Start > classEnd)
-            {
-                continue;
-            }
-
-            var indent = IndentAt(clean, span.Start);
-            if (indent <= classIndent)
-            {
-                continue;
-            }
-
-            if (bodyIndent < 0 || indent < bodyIndent)
-            {
-                bodyIndent = indent;
-            }
-        }
-
-        return bodyIndent >= 0;
-    }
-
-    private static bool IsDataclass(string quoted, string clean, int classStart,
-        IReadOnlyList<StatementScanner.Span> statements)
-    {
-        var classIndent = IndentAt(clean, classStart);
-        var index = 0;
-        while (index < statements.Count && statements[index].Start != classStart)
-        {
-            index++;
-        }
-
-        for (var n = index - 1; n >= 0; n--)
-        {
-            var span = statements[n];
-            if (IndentAt(clean, span.Start) != classIndent)
-            {
-                return false;
-            }
-
-            var i = span.Start;
-            VapourSynthBinder.SkipWs(quoted, ref i, span.End);
-            if (i >= span.End || quoted[i] != '@')
-            {
-                return false;
-            }
-
-            if (DecoratorIsDataclass(quoted, i + 1, span.End))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool DecoratorIsDataclass(string quoted, int start, int end)
-    {
-        var i = start;
-        VapourSynthBinder.SkipWs(quoted, ref i, end);
-        var last = "";
-        while (VapourSynthBinder.TryIdent(quoted, ref i, end, out var part))
-        {
-            last = part;
-            VapourSynthBinder.SkipWs(quoted, ref i, end);
-            if (i >= end || quoted[i] != '.')
-            {
-                break;
-            }
-
-            i++;
-            VapourSynthBinder.SkipWs(quoted, ref i, end);
-        }
-
-        return last == "dataclass";
-    }
-
-    private static string[]? DataclassParameters(string quoted, string clean, int classStart,
-        IReadOnlyList<(int Start, int End)> classes, IReadOnlyList<StatementScanner.Span> statements)
-    {
-        if (!TryClassRange(classStart, classes, out var classEnd, out var bodyIndent, statements, clean))
-        {
-            return [];
-        }
-
-        var fields = new List<string>();
-        foreach (var span in statements)
-        {
-            if (span.Start <= classStart || span.Start > classEnd)
-            {
-                continue;
-            }
-
-            if (IndentAt(clean, span.Start) != bodyIndent)
-            {
-                continue;
-            }
-
-            if (VapourSynthBinder.Keyword(quoted, span.Start, span.End, "def") ||
-                VapourSynthBinder.Keyword(quoted, span.Start, span.End, "class") ||
-                VapourSynthBinder.Keyword(quoted, span.Start, span.End, "async"))
-            {
-                continue;
-            }
-
-            var i = span.Start;
-            if (!VapourSynthBinder.TryIdent(quoted, ref i, span.End, out var name) || name.StartsWith('_'))
-            {
-                continue;
-            }
-
-            VapourSynthBinder.SkipWs(quoted, ref i, span.End);
-            if (i >= span.End || quoted[i] is not ('=' or ':'))
-            {
-                continue;
-            }
-
-            var end = span.End;
-            while (end > span.Start && char.IsWhiteSpace(quoted[end - 1]))
-            {
-                end--;
-            }
-
-            fields.Add(quoted[span.Start..end].Trim());
-        }
-
-        return fields.Count == 0 ? [] : [..fields];
-    }
-
-    private static string[]? TypeMembers(string quoted, string clean, int classStart,
-        IReadOnlyList<(int Start, int End)> classes, IReadOnlyList<StatementScanner.Span> statements)
-    {
-        if (!TryClassRange(classStart, classes, out var classEnd, out var bodyIndent, statements, clean))
-        {
-            return null;
-        }
-
-        var names = new List<string>();
-        foreach (var span in statements)
-        {
-            if (span.Start <= classStart || span.Start > classEnd)
-            {
-                continue;
-            }
-
-            if (IndentAt(clean, span.Start) != bodyIndent)
-            {
-                continue;
-            }
-
-            if (VapourSynthBinder.Keyword(quoted, span.Start, span.End, "def") ||
-                VapourSynthBinder.Keyword(quoted, span.Start, span.End, "class") ||
-                VapourSynthBinder.Keyword(quoted, span.Start, span.End, "async"))
-            {
-                continue;
-            }
-
-            var i = span.Start;
-            VapourSynthBinder.SkipWs(quoted, ref i, span.End);
-            if (!VapourSynthBinder.TryIdent(quoted, ref i, span.End, out var name) || name.StartsWith('_'))
-            {
-                continue;
-            }
-
-            VapourSynthBinder.SkipWs(quoted, ref i, span.End);
-            if (i >= span.End || quoted[i] is not ('=' or ':'))
-            {
-                continue;
-            }
-
-            names.Add(name);
-        }
-
-        return names.Count == 0 ? null : [..names];
-    }
-
-    private static bool IsRecordTypeClass(string quoted, int start, int end) =>
-        ClassHasBase(quoted, start, end, record: true);
-
-    private static bool IsTypeNameClass(string quoted, int start, int end) =>
-        ClassHasBase(quoted, start, end, record: false);
-
-    private static bool IsEnumClass(string quoted, int start, int end, string name)
-    {
-        if (name.EndsWith("Enum", StringComparison.Ordinal))
-        {
-            return true;
-        }
-
-        if (!TryClassBases(quoted, start, end, out var open, out var close))
-        {
-            return false;
-        }
-
-        foreach (var ident in BaseIdents(quoted, open + 1, close))
-        {
-            if (IsEnumBase(ident))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static string? TypeBases(string quoted, int start, int end)
-    {
-        if (!TryClassBases(quoted, start, end, out var open, out var close))
-        {
-            return null;
-        }
-
-        var names = BaseIdents(quoted, open + 1, close);
-        if (names.Length == 0)
-        {
-            return null;
-        }
-
-        var shown = 0;
-        for (var i = 0; i < names.Length; i++)
-        {
-            if (names[i].StartsWith('_'))
-            {
-                continue;
-            }
-
-            names[shown++] = names[i];
-        }
-
-        if (shown == 0)
-        {
-            shown = names.Length;
-        }
-
-        return string.Join(", ", names, 0, shown);
-    }
-
-    private static bool ClassHasBase(string quoted, int start, int end, bool record) =>
-        TryClassBases(quoted, start, end, out var open, out var close) &&
-        HasNamedBase(quoted, open + 1, close, record);
-
-    private static bool TryClassBases(string quoted, int start, int end, out int open, out int close)
-    {
-        open = -1;
-        close = -1;
-        var i = VapourSynthBinder.AfterKeyword(quoted, start, end, "class");
-        if (!VapourSynthBinder.TryIdent(quoted, ref i, end, out _))
-        {
-            return false;
-        }
-
-        VapourSynthBinder.SkipWs(quoted, ref i, end);
-        if (!SkipTypeParams(quoted, ref i, end))
-        {
-            return false;
-        }
-
-        if (i >= end || quoted[i] != '(')
-        {
-            return false;
-        }
-
-        open = i;
-        close = FunctionHeaders.MatchingClose(quoted, i, end);
-        return close > i;
-    }
-
-    private static bool HasNamedBase(string text, int start, int end, bool record)
-    {
-        var depth = 0;
-        var ident = -1;
-        var last = "";
-        for (var i = start; i <= end; i++)
-        {
-            var c = i < end ? text[i] : ',';
-            if (depth == 0 && ident >= 0 && (i == end || !BufferLexer.IsIdentifier(c)))
-            {
-                last = text[ident..i];
-                ident = -1;
-            }
-
-            if (c is '[' or '(')
-            {
-                depth++;
-                continue;
-            }
-
-            if (c is ']' or ')')
-            {
-                if (depth > 0)
+                var span = statements[i];
+                if (body.Indent.HasValue && IndentAt(clean, span.Start) != body.Indent.Value)
                 {
-                    depth--;
+                    continue;
                 }
 
-                continue;
-            }
-
-            if (depth != 0)
-            {
-                continue;
-            }
-
-            if (i < end && BufferLexer.IsIdentifier(c) && (ident >= 0 || c is < '0' or > '9'))
-            {
-                if (ident < 0)
+                if (body.Indent.HasValue && innerAt[i] is { Name: "__init__" } constructor && constructor.Start == span.Start)
                 {
-                    ident = i;
+                    return new(name, WithoutReceiver(constructor.Parameters));
                 }
 
-                continue;
+                if (members != null)
+                {
+                    AddMembers(quoted, span.Start, span.End, members);
+                }
             }
 
-            if (c == ',' && MatchesNamedBase(last, record))
+            if (members is { Count: > 0 })
             {
-                return true;
+                var isEnum = enumBase || name.EndsWith("Enum", StringComparison.Ordinal);
+                return new(name, [..members], isEnum ? SymbolKind.Enum : SymbolKind.Namespace,
+                    ReturnType: isEnum ? "Enum: " + string.Join(" | ", members) : "Class");
             }
         }
 
-        return false;
+        return new(name, null, SymbolKind.Namespace, ReturnType: "Class");
     }
 
+    // Collects simple and chained class assignments through the shared target reader.
+    private static void AddMembers(string text, int start, int end, List<string> members)
+    {
+        if (ReadAssignment(text, start, end) is not { Augmented: false, Unpacks: false } assignment)
+        {
+            return;
+        }
+
+        Add(assignment.Target);
+        var next = assignment.ValueStart;
+        while (next >= 0 && ReadChainedTarget(text, ref next, end) is { } target)
+        {
+            Add(target);
+        }
+
+        void Add(Range target)
+        {
+            var name = text[target];
+            if (!name.StartsWith('_') && ParameterNames.IsPythonImportName(name))
+            {
+                members.Add(name);
+            }
+        }
+    }
+
+    // Reads the final identifier of each positional base, ignoring type arguments.
     private static string[] BaseIdents(string text, int start, int end)
     {
         var names = new List<string>();
@@ -607,12 +246,6 @@ internal static class VapourSynthClassRanges
         return [..names];
     }
 
-    private static bool MatchesNamedBase(string name, bool record) =>
-        record ? name is "TypedDict" or "NamedTuple" : IsTypeNameBase(name);
-
-    private static bool IsTypeNameBase(string name) =>
-        IsEnumBase(name) || name is "ABC" or "Protocol";
-
     private static bool IsEnumBase(string name) =>
         name.Length > 0 && (name.EndsWith("Enum", StringComparison.Ordinal) ||
             name is "IntFlag" or "Flag");
@@ -622,7 +255,7 @@ internal static class VapourSynthClassRanges
         var skip = 0;
         if (parameters.Count > 0)
         {
-            var first = ParameterNames.LocalName(parameters[0]);
+            var first = ParameterNames.ReadPython(parameters[0]).Name;
             if (first is "self" or "cls")
             {
                 skip = 1;
@@ -643,60 +276,49 @@ internal static class VapourSynthClassRanges
         return rest;
     }
 
-    private static bool TryClass(string quoted, string clean, StatementScanner.Span span, out int headerEnd)
+    // Reads the class name and bases once, retaining the name during incomplete edits.
+    private static ClassRange? ReadClass(string text, IReadOnlyList<StatementScanner.Span> statements, int index,
+        CancellationToken token)
     {
-        headerEnd = span.Start;
-        if (!VapourSynthBinder.Keyword(quoted, span.Start, span.End, "class"))
+        var span = statements[index];
+        var i = AfterKeyword(text, span.Start, span.End, "class");
+        if (!TryIdent(text, ref i, span.End, out var name))
         {
-            return false;
+            return null;
         }
 
-        var i = VapourSynthBinder.AfterKeyword(quoted, span.Start, span.End, "class");
-        if (!VapourSynthBinder.TryIdent(quoted, ref i, span.End, out _))
+        SkipWs(text, ref i, span.End);
+        if (i < span.End && text[i] == '[')
         {
-            return false;
-        }
-
-        VapourSynthBinder.SkipWs(quoted, ref i, span.End);
-        if (!SkipTypeParams(quoted, ref i, span.End))
-        {
-            return false;
-        }
-
-        var close = i > 0 ? i - 1 : 0;
-        if (i < span.End && quoted[i] == '(')
-        {
-            var match = FunctionHeaders.MatchingClose(clean, i, span.End);
-            if (match < 0)
+            var typeParamsEnd = FunctionHeaders.Matching(text, i, span.End);
+            if (typeParamsEnd < 0)
             {
-                return false;
+                return new(name, default, span.End, null);
             }
 
-            close = match;
+            i = typeParamsEnd + 1;
+            SkipWs(text, ref i, span.End);
         }
 
-        headerEnd = HeaderColon(clean, close);
-        return headerEnd > close;
+        var bases = default(Range);
+        if (i < span.End && text[i] == '(')
+        {
+            var close = FunctionHeaders.Matching(text, i, span.End, token);
+            if (close < 0)
+            {
+                return new(name, default, span.End, null);
+            }
+
+            bases = (i + 1)..close;
+            i = close + 1;
+        }
+
+        var suite = ExpressionParts.IndexOutsideBrackets(text, ':', i, span.End);
+        var headerEnd = suite < 0 ? i : suite + 1;
+        return new(name, bases, headerEnd, ReadBlock(text, statements, index, headerEnd));
     }
 
-    private static bool SkipTypeParams(string quoted, ref int i, int end)
-    {
-        if (i >= end || quoted[i] != '[')
-        {
-            return true;
-        }
-
-        var match = FunctionHeaders.MatchingBracket(quoted, i, end);
-        if (match < 0)
-        {
-            return false;
-        }
-
-        i = match + 1;
-        VapourSynthBinder.SkipWs(quoted, ref i, end);
-        return true;
-    }
-
+    // Locates the physical line used to measure indentation.
     private static int LineStart(string text, int offset)
     {
         var i = offset;
@@ -708,6 +330,7 @@ internal static class VapourSynthClassRanges
         return i;
     }
 
+    // Counts spaces and tabs for the editor's indentation comparison.
     private static int LineIndent(string text, int lineStart)
     {
         var n = 0;

@@ -13,6 +13,10 @@ using static AssistHarness;
 [CollectionDefinition("NativeCatalog", DisableParallelization = true)]
 public class NativeCatalogCollection;
 
+/// <summary>
+/// Checks installed native engines and packages. Results depend on the machine, so these run only on request.
+/// </summary>
+[Trait("Category", "Integration")]
 [Collection("NativeCatalog")]
 public class BrowseCatalogTests : TestsBase
 {
@@ -20,7 +24,7 @@ public class BrowseCatalogTests : TestsBase
     {
     }
 
-    [Fact]
+    [Fact(Explicit = true)]
     public async Task Analyze_InstalledSourceFallback_TypesClip()
     {
         Assert.SkipUnless(VsHelper.TryFindLibrary(out _), "VapourSynth native library was not found.");
@@ -38,7 +42,7 @@ public class BrowseCatalogTests : TestsBase
                 function is { Namespace: "ffms2", Name: "Source" } or { Namespace: "bs", Name: "VideoSource" }),
             "Neither ffms2.Source nor bs.VideoSource is installed.");
         var factory = Languages(new InstalledVapourSynthCatalog());
-        var language = factory.Create(ScriptLanguageFactory.VapourSynth);
+        var language = factory.Create(ScriptLanguage.VapourSynth);
         Assert.NotNull(language);
         var clipAt = text.IndexOf("clip =", StringComparison.Ordinal) + 2;
         var vsCoreAt = text.IndexOf("vs.core", StringComparison.Ordinal) + "vs.".Length;
@@ -52,18 +56,18 @@ public class BrowseCatalogTests : TestsBase
         Assert.Equal("Core", vsCore.Hover?.Text);
     }
 
-    [Fact]
+    [Fact(Explicit = true)]
     public async Task BrowseAsync_InstalledVapourSynth_EveryRowHasHint()
     {
         Assert.SkipUnless(VsHelper.TryFindLibrary(out _), "VapourSynth native library was not found.");
         var files = new FileSystemService(new FileSystem());
         var roots = VsRoots();
         Assert.SkipWhen(roots.Count == 0, "VapourSynth search roots were not found.");
-        var extra = ScriptPackages.List(roots, files, TestContext.Current.CancellationToken);
-        var factory = Languages(new InstalledVapourSynthCatalog(), vapoursynthIncludes: new InstalledPythonIncludes(roots, files));
+        var factory = Languages(new InstalledVapourSynthCatalog(), vapoursynthIncludes: new InstalledPythonIncludes(roots, files),
+            packages: new InstalledPackages(roots, files));
 
-        var groups = await factory.BrowseAsync(ScriptLanguageFactory.VapourSynth, "import vapoursynth as vs\n",
-            TestContext.Current.CancellationToken, extraPackages: extra);
+        var groups = await factory.BrowseAsync(ScriptLanguage.VapourSynth, "import vapoursynth as vs\n",
+            TestContext.Current.CancellationToken);
 
         WriteCatalog(groups);
         Assert.NotEmpty(groups);
@@ -71,7 +75,7 @@ public class BrowseCatalogTests : TestsBase
         Assert.True(bad.Length == 0, "Explorer hints missing or unknown:\n" + string.Join("\n", bad));
     }
 
-    [Fact]
+    [Fact(Explicit = true)]
     public async Task BrowseAsync_InstalledAviSynth_EveryRowHasHint()
     {
         Assert.SkipUnless(AvsScript.TryFindLibrary(out _), "AviSynth+ native library was not found.");
@@ -79,7 +83,7 @@ public class BrowseCatalogTests : TestsBase
         var factory = Languages(avisynth: new InstalledAviSynthCatalog(), autoload: new InstalledAviSynthDirectory(files),
             avisynthIncludes: new InstalledAviSynthIncludes(files));
 
-        var groups = await factory.BrowseAsync(ScriptLanguageFactory.AviSynth, "BlankClip()\n",
+        var groups = await factory.BrowseAsync(ScriptLanguage.AviSynth, "BlankClip()\n",
             TestContext.Current.CancellationToken);
 
         WriteCatalog(groups);
@@ -134,32 +138,37 @@ public class BrowseCatalogTests : TestsBase
             .ToArray();
     }
 
-    private sealed class InstalledVapourSynthCatalog : IVapourSynthNativeCatalog
+    private class InstalledVapourSynthCatalog : IVapourSynthNativeCatalog
     {
         public IReadOnlyList<VapourSynthFunction> Read() =>
             VsCatalog.Read().Select(x =>
                 new VapourSynthFunction(x.Namespace, x.Name, x.Arguments, x.ReturnType, x.PluginName)).ToArray();
     }
 
-    private sealed class InstalledAviSynthCatalog : IAviSynthNativeCatalog
+    private class InstalledAviSynthCatalog : IAviSynthNativeCatalog
     {
         public IReadOnlyList<AviSynthFilter> Read() =>
             AvsCatalog.Read().Select(x => new AviSynthFilter(x.Name, x.Arguments, x.Category)).ToArray();
     }
 
-    private sealed class InstalledPythonIncludes(IReadOnlyList<string> roots, IFileSystemService files) : IIncludeSource
+    private class InstalledPythonIncludes(IReadOnlyList<string> roots, IFileSystemService files) : IIncludeSource
     {
         public IncludeFile? Read(string specifier, string? fromPath) =>
             ScriptFiles.PythonModule(specifier, fromPath, roots, files);
     }
 
-    private sealed class InstalledAviSynthIncludes(IFileSystemService files) : IIncludeSource
+    private class InstalledPackages(IReadOnlyList<string> roots, IFileSystemService files) : IPackageDirectory
+    {
+        public IReadOnlyList<string> Packages(CancellationToken token) => ScriptPackages.List(roots, files, token);
+    }
+
+    private class InstalledAviSynthIncludes(IFileSystemService files) : IIncludeSource
     {
         public IncludeFile? Read(string specifier, string? fromPath) =>
             ScriptFiles.AviSynth(specifier, fromPath, AvsScript.GetPluginDirectories(), files);
     }
 
-    private sealed class InstalledAviSynthDirectory(IFileSystemService files) : IScriptDirectory
+    private class InstalledAviSynthDirectory(IFileSystemService files) : IScriptDirectory
     {
         public IReadOnlyList<string> Roots() => AvsScript.GetPluginDirectories();
 

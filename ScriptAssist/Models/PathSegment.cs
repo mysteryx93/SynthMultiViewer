@@ -3,7 +3,7 @@ namespace HanumanInstitute.ScriptAssist;
 /// <summary>
 /// One identifier in a dotted, called, or indexed expression.
 /// </summary>
-public sealed class PathSegment
+internal class PathSegment
 {
     /// <summary>
     /// Gets the identifier text.

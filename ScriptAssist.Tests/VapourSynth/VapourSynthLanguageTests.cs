@@ -31,11 +31,178 @@ public class VapourSynthLanguageTests
         Assert.Contains(reply.Items, x => x.InsertionText == expected);
     }
 
-    [Fact]
-    public void Analyze_ClipAssignment_OffersBoundPlugins()
+    [Theory]
+    [InlineData("clip = vs.core.std.BlankClip()\nclip.", TestDisplayName = "Analyze_ClipAssignment_OffersBoundPlugins")]
+    [InlineData("clip = core.std.BlankClip()\nclip[0:10].", TestDisplayName = "Analyze_Slice_KeepsNodeType")]
+    [InlineData("a = core.std.BlankClip()\nb = a + a\nb.", TestDisplayName = "Analyze_Add_KeepsNodeType")]
+    [InlineData("def f(clip: vs.VideoNode):\n    clip.", TestDisplayName = "Analyze_Annotation_TypesParameter")]
+    [InlineData("def f(clip):\n    clip.", TestDisplayName = "Analyze_ClipParameter_OffersBoundPlugins")]
+    [InlineData("""
+        def f(clip):
+            if True:
+                clip.
+        """, TestDisplayName = "Analyze_IndentedBody_KeepsClipScope")]
+    [InlineData("""
+        class C:
+            def g(self, clip):
+                clip.
+        """, TestDisplayName = "Analyze_ClassMethod_KeepsClipScope")]
+    [InlineData("""
+        clip = core.std.BlankClip(
+        width=640
+        )
+        clip.
+        """, TestDisplayName = "Analyze_MultilineCall_DoesNotTreatKeywordAsLocal")]
+    [InlineData("clip: vs.VideoNode\nclip.", TestDisplayName = "Analyze_AnnotationOnlyVariable_IsTyped")]
+    [InlineData("name = \"hello\nclip = core.std.BlankClip()\nclip.", TestDisplayName = "Analyze_UnterminatedString_RecoversOnNewline")]
+    [InlineData("""
+        def f(clip):
+            result = core.std.BlankClip(
+        width=640
+            )
+            clip.
+        """, TestDisplayName = "Analyze_MultilineCallInsideFunction_KeepsScope")]
+    [InlineData("""
+        def outer(clip):
+            def inner():
+                result = clip
+                result.
+        """, TestDisplayName = "Analyze_NestedInnerAssignment_InfersClipType")]
+    [InlineData("def f(clip): value = core.std.BlankClip(); value.", TestDisplayName = "Analyze_OneLineFunctionBody_StaysInScope")]
+    [InlineData("clip = core.std.BlankClip()\n(clip).", TestDisplayName = "Analyze_ParenthesizedKnownClip_KeepsMembers")]
+    [InlineData("""
+        base = core.std.BlankClip()
+        def f(source=base):
+            source.
+        """, TestDisplayName = "Analyze_ParameterDefault_InfersFromAssignedName")]
+    [InlineData("""
+        def f(text="a\"b") -> vs.VideoNode:
+            return clip
+        clip = f()
+        clip.
+        """, TestDisplayName = "Analyze_EscapedQuoteInDefault_KeepsReturnType")]
+    [InlineData("""
+        class C:
+            def Apply(self, clip):
+                clip.
+        """, TestDisplayName = "Analyze_ClassMethodBody_KeepsClipParameter")]
+    [InlineData("""
+        def f():
+            make = 1
+            def make() -> vs.VideoNode:
+                return clip
+            result = make()
+            result.
+        """, TestDisplayName = "Analyze_LaterNestedFunction_ReplacesEarlierValue")]
+    [InlineData("""
+        def f():
+            base = core.std.BlankClip()
+            def inner(source=base):
+                source.
+        """, TestDisplayName = "Analyze_NestedDefault_InfersFromEnclosingAssignment")]
+    [InlineData("""
+        clip = core.std.BlankClip()
+        class C:
+            clip = 1
+        clip.
+        """, TestDisplayName = "Analyze_ClassBodyAssignment_DoesNotShadowModule")]
+    [InlineData("""
+        class C:
+            def g(self):
+                def make(clip) -> vs.VideoNode:
+                    return clip
+                result = make(clip)
+                result.
+        """, TestDisplayName = "Analyze_ClassMethodNestedDef_TypesResult")]
+    [InlineData("""
+        crop = core.std.Crop
+        clip = crop(core.std.BlankClip(), 0, 0, 0, 0)
+        clip.
+        """, TestDisplayName = "Analyze_DirectFunctionAlias_KeepsReturnType")]
+    [InlineData("""
+        source = (core.std.BlankClip()
+        .std.Crop(left=2))
+        source.
+        """, TestDisplayName = "Analyze_GroupedMultilineExpression_KeepsNodeType")]
+    [InlineData("""
+        source = (core.std
+        .BlankClip() * 2)
+        source.
+        """, TestDisplayName = "Analyze_GroupedMultilineArithmetic_KeepsNodeType")]
+    [InlineData("""
+        clip = core.std.BlankClip()
+        clip = FrameRateConverter(clip, preset="faster")
+        clip.
+        """, TestDisplayName = "Analyze_UnknownCallAssignment_KeepsClip")]
+    [InlineData("source = core.std.BlankClip()\r# comment\rother = source\rother.", TestDisplayName = "Analyze_CarriageReturnLineComment_DoesNotSuppressRest")]
+    [InlineData("""
+        source = core.std.BlankClip()
+        del entries[source]
+        source.
+        """, TestDisplayName = "Analyze_DeletedClipInSubscript_KeepsNodeType")]
+    [InlineData("""
+        source = core.std.BlankClip()
+        for mapping[source] in things:
+            pass
+        source.
+        """, TestDisplayName = "Analyze_LoopSubscriptTarget_KeepsNodeType")]
+    [InlineData("""
+        Filter = 2
+        def f(clip):
+            def Filter(clip) -> vs.VideoNode:
+                return clip
+            result = Filter(clip)
+            result.
+        """, TestDisplayName = "Analyze_LocalFunction_ShadowsGlobalScalar")]
+    [InlineData("""
+        def process(source: vs.VideoNode):
+            target = source
+            target.
+        """, TestDisplayName = "Analyze_AssignedAnnotatedParameter_KeepsType")]
+    [InlineData("""
+        source = core.std.BlankClip()
+        def process(source: int, other=source):
+            other.
+        """, TestDisplayName = "Analyze_HeaderDefault_UsesEnclosingScope")]
+    [InlineData("""
+        from vapoursynth import VideoNode as Node
+        def process(Node: int) -> Node:
+            return None
+        clip = process()
+        clip.
+        """, TestDisplayName = "Analyze_HeaderReturnAlias_UsesEnclosingScope")]
+    [InlineData("""
+        def clip(clip: vs.VideoNode):
+            target = clip
+            target.
+        """, TestDisplayName = "Analyze_ParameterSharingFunctionName_KeepsInference")]
+    [InlineData("""
+        clip = core.std.BlankClip()
+        clip *= 2
+        clip.
+        """, TestDisplayName = "Analyze_MultiplyAssign_KeepsClipMembers")]
+    [InlineData("(clip) = core.std.BlankClip()\nclip.", TestDisplayName = "Analyze_GroupedSingleTarget_InfersRhs")]
+    [InlineData("""
+        async def f():
+            source = core.std.BlankClip()
+            source.
+        """, TestDisplayName = "Analyze_AsyncDefBody_KeepsLocals")]
+    [InlineData("((clip)) = core.std.BlankClip()\nclip.", TestDisplayName = "Analyze_NestedGroupedAssignment_InfersRhs")]
+    [InlineData("( (clip) ) = core.std.BlankClip()\nclip.", TestDisplayName = "Analyze_SpacedGroupedAssignment_InfersRhs")]
+    [InlineData("""
+        left = core.std.BlankClip()
+        right = core.std.BlankClip()
+        result = left if enabled else right
+        result.
+        """, TestDisplayName = "Analyze_ConditionalSameBranchTypes_KeepsNode")]
+    [InlineData("""
+        broken = (
+        async def good():
+            clip = core.std.BlankClip()
+            clip.
+        """, TestDisplayName = "Analyze_BrokenInputBeforeAsyncDef_RecoversFunction")]
+    public void Analyze_NodeValue_OffersNodeMembers(string text)
     {
-        const string text = "clip = vs.core.std.BlankClip()\nclip.";
-
         var reply = VsService().Analyze(text, text.Length, Vs);
 
         Assert.Contains(reply.Items, x => x.InsertionText == "std");
@@ -72,136 +239,118 @@ public class VapourSynthLanguageTests
         Assert.Contains(reply.Items, x => x.InsertionText == "Crop");
     }
 
-    [Fact]
-    public void Analyze_Slice_KeepsNodeType()
+    [Theory]
+    [InlineData("def f(clip):\n    return clip\nclip.", TestDisplayName = "Analyze_FunctionParameter_DoesNotLeak")]
+    [InlineData("""
+        class C:
+            def g(self, clip):
+                return clip
+        clip.
+        """, TestDisplayName = "Analyze_AfterClassMethod_DoesNotLeakClip")]
+    [InlineData("super = core.svp1.Super()\nsuper.", TestDisplayName = "Analyze_MultiKeyReturn_StaysUnknown")]
+    [InlineData("""
+        def f():
+            from vapoursynth import core as local
+            local.std.BlankClip()
+        local.
+        """, TestDisplayName = "Analyze_ScopedCoreAlias_DoesNotLeak")]
+    [InlineData("""
+        def f(clip): value = 1; leak = core.std.BlankClip()
+        leak.
+        """, TestDisplayName = "Analyze_OneLineFunctionLocal_DoesNotLeak")]
+    [InlineData("""
+        clip = core.std.BlankClip()
+        clip, value = other
+        clip.
+        """, TestDisplayName = "Analyze_Unpacking_OverwritesExistingTypes")]
+    [InlineData("""
+        source = core.std.BlankClip()
+        result = not source
+        result.
+        """, TestDisplayName = "Analyze_NotExpression_IsNotVideoNode")]
+    [InlineData("""
+        source = core.std.BlankClip()
+        result = source is source
+        result.
+        """, TestDisplayName = "Analyze_IdentityExpression_IsNotVideoNode")]
+    [InlineData("""
+        source = core.std.BlankClip()
+        result = source.width[0]
+        result.
+        """, TestDisplayName = "Analyze_IndexedWidth_DoesNotKeepClipType")]
+    [InlineData("""
+        source = core.std.BlankClip()
+        result = source.unknown[0]
+        result.
+        """, TestDisplayName = "Analyze_IndexedUnknownMember_DoesNotKeepClipType")]
+    [InlineData("""
+        source = core.std.BlankClip()
+        other = source
+        source = other = 3
+        other.
+        """, TestDisplayName = "Analyze_ChainedRebinding_InvalidatesNodeType")]
+    [InlineData("""
+        source = core.std.BlankClip()
+        del source
+        source.
+        """, TestDisplayName = "Analyze_DeletedName_InvalidatesNodeType")]
+    [InlineData("""
+        source = core.std.BlankClip()
+        for source in items:
+            pass
+        source.
+        """, TestDisplayName = "Analyze_LoopTarget_InvalidatesNodeType")]
+    [InlineData("""
+        source = core.std.BlankClip()
+        def f():
+            source: int
+            del source
+            source.
+        """, TestDisplayName = "Analyze_DeletedLocal_ShadowsOuterBinding")]
+    [InlineData("""
+        source = core.std.BlankClip()
+        (source, other) = get_pair()
+        source.
+        """, TestDisplayName = "Analyze_ParenthesizedUnpacking_InvalidatesType")]
+    [InlineData("""
+        source = core.std.BlankClip()
+        source, *other = get_pair()
+        source.
+        """, TestDisplayName = "Analyze_StarredUnpacking_InvalidatesType")]
+    [InlineData("""
+        source = core.std.BlankClip()
+        try:
+            pass
+        except Exception as source:
+            source.
+        """, TestDisplayName = "Analyze_ExceptAlias_InvalidatesPreviousType")]
+    [InlineData("""
+        async def f():
+            source = core.std.BlankClip()
+        source.
+        """, TestDisplayName = "Analyze_AsyncDef_DoesNotLeakLocals")]
+    [InlineData("""
+        left = core.std.BlankClip()
+        result = left if enabled else 1
+        result.
+        """, TestDisplayName = "Analyze_ConditionalMixedBranchTypes_StaysUnknown")]
+    [InlineData("""
+        import os
+        src = os.path.join(base, "Motion Estimation Torture Clip.avi")
+        src.
+        """, TestDisplayName = "Analyze_OsPathJoin_IsString")]
+    [InlineData("""
+        async def load() -> vs.VideoNode:
+            return core.std.BlankClip()
+        result = load()
+        result.
+        """, TestDisplayName = "Analyze_AsyncDefCall_StaysUnknown")]
+    public void Analyze_OtherValue_OmitsNodeMembers(string text)
     {
-        const string text = "clip = core.std.BlankClip()\nclip[0:10].";
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_Add_KeepsNodeType()
-    {
-        const string text = "a = core.std.BlankClip()\nb = a + a\nb.";
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_Annotation_TypesParameter()
-    {
-        const string text = "def f(clip: vs.VideoNode):\n    clip.";
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_ClipParameter_OffersBoundPlugins()
-    {
-        const string text = "def f(clip):\n    clip.";
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Hover_RadiusDefault_ShowsInt()
-    {
-        const string text = "def f(radius=1):\n    radius";
-
-        var hover = VsService().Analyze(text, text.Length, Vs).Hover;
-
-        Assert.NotNull(hover);
-        Assert.Equal("int", hover.Text);
-    }
-
-    [Fact]
-    public void Hover_BooleanDefault_ShowsBool()
-    {
-        const string text = "def f(flag=True):\n    flag";
-
-        var hover = VsService().Analyze(text, text.Length, Vs).Hover;
-
-        Assert.NotNull(hover);
-        Assert.Equal("bool", hover.Text);
-    }
-
-    [Fact]
-    public void Hover_StringDefault_ShowsStr()
-    {
-        const string text = "def f(name=\"x\"):\n    name";
-
-        var hover = VsService().Analyze(text, text.Length, Vs).Hover;
-
-        Assert.NotNull(hover);
-        Assert.Equal("str", hover.Text);
-    }
-
-    [Fact]
-    public void Hover_IntegerLiteral_ShowsInt()
-    {
-        const string text = "n = 4\nn";
-
-        var hover = VsService().Analyze(text, text.Length, Vs).Hover;
-
-        Assert.NotNull(hover);
-        Assert.Equal("int", hover.Text);
-    }
-
-    [Fact]
-    public void Hover_FloatLiteral_ShowsFloat()
-    {
-        const string text = "n = 1.5\nn";
-
-        var hover = VsService().Analyze(text, text.Length, Vs).Hover;
-
-        Assert.NotNull(hover);
-        Assert.Equal("float", hover.Text);
-    }
-
-    [Fact]
-    public void Analyze_FunctionParameter_DoesNotLeak()
-    {
-        const string text = "def f(clip):\n    return clip\nclip.";
-
         var reply = VsService().Analyze(text, text.Length, Vs);
 
         Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
         Assert.DoesNotContain(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Hover_HeaderClipAndType_AreSilent()
-    {
-        const string text = "def f(clip: vs.VideoNode):";
-
-        var clipHover = VsService().Analyze(text, text.IndexOf("clip", StringComparison.Ordinal) + 1, Vs).Hover;
-        var typeHover = VsService().Analyze(text, text.IndexOf("VideoNode", StringComparison.Ordinal) + 1, Vs).Hover;
-        var module = VsService().Analyze(text, text.IndexOf("vs.", StringComparison.Ordinal) + 1, Vs).Hover;
-
-        Assert.Null(clipHover);
-        Assert.Null(typeHover);
-        Assert.NotNull(module);
-        Assert.Equal("vapoursynth", module.Text);
-    }
-
-    [Fact]
-    public void Hover_AnnotatedClipInBody_ShowsVideoNode()
-    {
-        const string text = "def f(clip: vs.VideoNode):\n    clip";
-
-        var hover = VsService().Analyze(text, text.Length, Vs).Hover;
-
-        Assert.NotNull(hover);
-        Assert.Equal("VideoNode", hover.Text);
     }
 
     [Fact]
@@ -232,127 +381,6 @@ public class VapourSynthLanguageTests
     }
 
     [Fact]
-    public void Analyze_IndentedBody_KeepsClipScope()
-    {
-        const string text = """
-            def f(clip):
-                if True:
-                    clip.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_ClassMethod_KeepsClipScope()
-    {
-        const string text = """
-            class C:
-                def g(self, clip):
-                    clip.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_AfterClassMethod_DoesNotLeakClip()
-    {
-        const string text = """
-            class C:
-                def g(self, clip):
-                    return clip
-            clip.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_MultiKeyReturn_StaysUnknown()
-    {
-        const string text = "super = core.svp1.Super()\nsuper.";
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Hover_TupleAssignment_IsNotRoot()
-    {
-        const string text = "_MV_BLK = (4, 8, 16, 32, 64, 128)\n_MV_BLK";
-
-        var hover = VsService().Analyze(text, text.Length, Vs).Hover;
-
-        Assert.Null(hover);
-    }
-
-    [Fact]
-    public void Hover_ParenthesizedClip_ShowsVideoNode()
-    {
-        const string text = "clip = (core.std.BlankClip())\nclip";
-
-        var hover = VsService().Analyze(text, text.Length, Vs).Hover;
-
-        Assert.NotNull(hover);
-        Assert.Contains("VideoNode", hover.Text, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void Hover_NativeFunction_ShowsUnqualifiedSignature()
-    {
-        const string text = "core.std.BlankClip()";
-
-        var hover = VsService().Analyze(text, text.IndexOf("BlankClip", StringComparison.Ordinal) + 1, Vs).Hover;
-
-        Assert.NotNull(hover);
-        Assert.StartsWith("BlankClip(", hover.Text, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void Hover_AssignedClip_ShowsVideoNode()
-    {
-        const string text = "clip = core.std.BlankClip()\nclip";
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.NotNull(reply.Hover);
-        Assert.Contains("VideoNode", reply.Hover.Text, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void Hover_Core_ShowsCoreType()
-    {
-        const string text = "core.std";
-
-        var hover = VsService().Analyze(text, 2, Vs).Hover;
-
-        Assert.NotNull(hover);
-        Assert.Contains("Core", hover.Text, StringComparison.Ordinal);
-        Assert.DoesNotContain("plugin", hover.Text, StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Fact]
-    public void Hover_PluginNamespace_ShowsPlugin()
-    {
-        const string text = "core.std";
-
-        var hover = VsService().Analyze(text, text.Length, Vs).Hover;
-
-        Assert.NotNull(hover);
-        Assert.Contains("plugin", hover.Text, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain(": Core", hover.Text, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void Complete_NodeProperty_ShowsTypedSignature()
     {
         const string text = "clip = core.std.BlankClip()\nclip.";
@@ -362,39 +390,6 @@ public class VapourSynthLanguageTests
         var width = Assert.Single(reply.Items, x => x.InsertionText == "width");
         Assert.Equal("width: int", width.Signature);
         Assert.DoesNotContain("parameters unknown", width.Signature, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void Hover_NodeProperty_ShowsInt()
-    {
-        const string text = "clip = core.std.BlankClip()\nclip.width";
-
-        var hover = VsService().Analyze(text, text.Length, Vs).Hover;
-
-        Assert.NotNull(hover);
-        Assert.Equal("int", hover.Text);
-    }
-
-    [Fact]
-    public void Hover_FormatProperty_ShowsVideoFormat()
-    {
-        const string text = "clip = core.std.BlankClip()\nclip.format";
-
-        var hover = VsService().Analyze(text, text.Length, Vs).Hover;
-
-        Assert.NotNull(hover);
-        Assert.Equal("VideoFormat", hover.Text);
-    }
-
-    [Fact]
-    public void Hover_FpsProperty_ShowsFraction()
-    {
-        const string text = "clip = core.std.BlankClip()\nclip.fps";
-
-        var hover = VsService().Analyze(text, text.Length, Vs).Hover;
-
-        Assert.NotNull(hover);
-        Assert.Equal("Fraction", hover.Text);
     }
 
     [Fact]
@@ -465,23 +460,6 @@ public class VapourSynthLanguageTests
     }
 
     [Fact]
-    public void Analyze_MultilineCall_DoesNotTreatKeywordAsLocal()
-    {
-        const string text = """
-            clip = core.std.BlankClip(
-            width=640
-            )
-            clip.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "Crop");
-    }
-
-    [Fact]
     public void Analyze_MultilineCallKeyword_IsNotALocal()
     {
         const string text = "clip = core.std.BlankClip(\nwidth=640\n)\nw";
@@ -489,27 +467,6 @@ public class VapourSynthLanguageTests
         var reply = VsService().Analyze(text, text.Length, Vs);
 
         Assert.DoesNotContain(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Hover_StringAssignment_ShowsStr()
-    {
-        const string text = "name = \"hello\"";
-
-        var hover = VsService().Analyze(text, text.IndexOf("name", StringComparison.Ordinal) + 1, Vs).Hover;
-
-        Assert.NotNull(hover);
-        Assert.Equal("str", hover.Text);
-    }
-
-    [Fact]
-    public void Analyze_AnnotationOnlyVariable_IsTyped()
-    {
-        const string text = "clip: vs.VideoNode\nclip.";
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
     }
 
     [Fact]
@@ -534,81 +491,28 @@ public class VapourSynthLanguageTests
         Assert.DoesNotContain(reply.Items, x => x.InsertionText == "AudioTrim");
     }
 
-    [Fact]
-    public void Analyze_UnterminatedString_RecoversOnNewline()
-    {
-        const string text = "name = \"hello\nclip = core.std.BlankClip()\nclip.";
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_MultilineCallInsideFunction_KeepsScope()
-    {
-        const string text = """
-            def f(clip):
-                result = core.std.BlankClip(
-            width=640
-                )
-                clip.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "Crop");
-    }
-
-    [Fact]
-    public void Analyze_ScopedImportAssignment_InfersReturnType()
+    [Theory]
+    [InlineData("""
+        def f(clip):
+            from helper import Filter
+            result = Filter(clip)
+            result.
+        """, TestDisplayName = "Analyze_ScopedImportAssignment_InfersReturnType")]
+    [InlineData("""
+        Filter = 2
+        def f(clip):
+            from helper import Filter
+            result = Filter(clip)
+            result.
+        """, TestDisplayName = "Analyze_LocalImport_ShadowsGlobalScalar")]
+    public void Analyze_LocalImport_InfersReturnType(string text)
     {
         const string helper = "def Filter(clip) -> vs.VideoNode:\n    return clip\n";
-        var service = VsService(Includes(Read));
-        const string text = """
-            def f(clip):
-                from helper import Filter
-                result = Filter(clip)
-                result.
-            """;
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
+        var service = VsService(Includes("helper", helper));
 
         var reply = service.Analyze(text, text.Length, Vs);
 
         Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_NestedInnerAssignment_InfersClipType()
-    {
-        const string text = """
-            def outer(clip):
-                def inner():
-                    result = clip
-                    result.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_ScopedCoreAlias_DoesNotLeak()
-    {
-        const string text = """
-            def f():
-                from vapoursynth import core as local
-                local.std.BlankClip()
-            local.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
     }
 
     [Fact]
@@ -655,10 +559,8 @@ public class VapourSynthLanguageTests
     public void Analyze_ImportedContinuation_CompletesName(string newline)
     {
         const string helper = "def Filter(clip):\n    return clip\n";
-        var service = VsService(Includes(Read));
+        var service = VsService(Includes("helper", helper));
         var text = "from helper import \\" + newline + "Filter" + newline + "Fil";
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
 
         var reply = service.Analyze(text, text.Length, Vs);
 
@@ -666,155 +568,11 @@ public class VapourSynthLanguageTests
     }
 
     [Fact]
-    public void Insight_Assignment_ShadowsFunctionSymbol()
-    {
-        const string text = """
-            def Filter(clip) -> vs.VideoNode:
-                return clip
-            Filter = 2
-            Filter(
-            """;
-
-        var insight = VsService().Analyze(text, text.Length, Vs).Insight;
-
-        Assert.True(insight == null || insight.Overloads.All(x => x.Name != "Filter"));
-    }
-
-    [Fact]
-    public void Insight_ImportedAssignment_ShadowsFunctionSymbol()
-    {
-        const string helper = "def Filter(clip) -> vs.VideoNode:\n    return clip\n";
-        var service = VsService(Includes(Read));
-        const string text = "from helper import Filter\nFilter = 2\nFilter(";
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
-
-        var insight = service.Analyze(text, text.Length, Vs).Insight;
-
-        Assert.True(insight == null || insight.Overloads.All(x => x.Name != "Filter"));
-    }
-
-    [Fact]
-    public void Insight_LaterImport_ReplacesEarlierValue()
-    {
-        const string helper = "def Filter(clip) -> vs.VideoNode:\n    return clip\n";
-        var service = VsService(Includes(Read));
-        const string text = "Filter = 1\nfrom helper import Filter\nFilter(";
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
-
-        var insight = service.Analyze(text, text.Length, Vs).Insight;
-
-        Assert.NotNull(insight);
-        Assert.Equal("Filter", insight.Overloads[0].Name);
-    }
-
-    [Fact]
-    public void Insight_LaterDef_ReplacesEarlierValue()
-    {
-        const string text = """
-            Filter = 1
-            def Filter(clip) -> vs.VideoNode:
-                return clip
-            Filter(
-            """;
-
-        var insight = VsService().Analyze(text, text.Length, Vs).Insight;
-
-        Assert.NotNull(insight);
-        Assert.Equal("Filter", insight.Overloads[0].Name);
-    }
-
-    [Fact]
-    public void Analyze_OneLineFunctionLocal_DoesNotLeak()
-    {
-        const string text = """
-            def f(clip): value = 1; leak = core.std.BlankClip()
-            leak.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_OneLineFunctionBody_StaysInScope()
-    {
-        const string text = "def f(clip): value = core.std.BlankClip(); value.";
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_Unpacking_OverwritesExistingTypes()
-    {
-        const string text = """
-            clip = core.std.BlankClip()
-            clip, value = other
-            clip.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_ParenthesizedKnownClip_KeepsMembers()
-    {
-        const string text = "clip = core.std.BlankClip()\n(clip).";
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_ParameterDefault_InfersFromAssignedName()
-    {
-        const string text = """
-            base = core.std.BlankClip()
-            def f(source=base):
-                source.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_EscapedQuoteInDefault_KeepsReturnType()
-    {
-        const string text = """
-            def f(text="a\"b") -> vs.VideoNode:
-                return clip
-            clip = f()
-            clip.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
     public void Analyze_ImportedEscapedQuoteDefault_KeepsReturnType()
     {
         const string helper = "def f(text=\"a\\\"b\") -> vs.VideoNode:\n    return clip\n";
-        var service = VsService(Includes(Read));
+        var service = VsService(Includes("helper", helper));
         const string text = "from helper import f\nclip = f()\nclip.";
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
 
         var reply = service.Analyze(text, text.Length, Vs);
 
@@ -837,41 +595,10 @@ public class VapourSynthLanguageTests
     }
 
     [Fact]
-    public void Analyze_ClassMethodBody_KeepsClipParameter()
-    {
-        const string text = """
-            class C:
-                def Apply(self, clip):
-                    clip.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_LaterNestedFunction_ReplacesEarlierValue()
-    {
-        const string text = """
-            def f():
-                make = 1
-                def make() -> vs.VideoNode:
-                    return clip
-                result = make()
-                result.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
     public void Analyze_LaterNestedFunction_ShadowsImportedMake()
     {
         const string helper = "def make() -> vs.VideoNode:\n    return clip\n";
-        var service = VsService(Includes(Read));
+        var service = VsService(Includes("helper", helper));
         const string text = """
             def f():
                 from helper import make
@@ -880,8 +607,6 @@ public class VapourSynthLanguageTests
                 result = make()
                 result.
             """;
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
 
         var reply = service.Analyze(text, text.Length, Vs);
 
@@ -889,70 +614,19 @@ public class VapourSynthLanguageTests
     }
 
     [Fact]
-    public void Analyze_NestedDefault_InfersFromEnclosingAssignment()
-    {
-        const string text = """
-            def f():
-                base = core.std.BlankClip()
-                def inner(source=base):
-                    source.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_ClassBodyAssignment_DoesNotShadowModule()
-    {
-        const string text = """
-            clip = core.std.BlankClip()
-            class C:
-                clip = 1
-            clip.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
     public void Analyze_ClassBodyImport_DoesNotLeak()
     {
         const string helper = "def Filter():\n    return 1\n";
-        var service = VsService(Includes(Read));
+        var service = VsService(Includes("helper", helper));
         const string text = """
             class C:
                 import helper as h
             h.
             """;
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
 
         var reply = service.Analyze(text, text.Length, Vs);
 
         Assert.DoesNotContain(reply.Items, x => x.InsertionText == "Filter");
-    }
-
-    [Fact]
-    public void Analyze_ClassMethodNestedDef_TypesResult()
-    {
-        const string text = """
-            class C:
-                def g(self):
-                    def make(clip) -> vs.VideoNode:
-                        return clip
-                    result = make(clip)
-                    result.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
     }
 
     [Fact]
@@ -1008,95 +682,6 @@ public class VapourSynthLanguageTests
     }
 
     [Fact]
-    public void Hover_StringWithOperator_ShowsStr()
-    {
-        const string text = "name = \"a+b\"";
-
-        var hover = VsService().Analyze(text, text.IndexOf("name", StringComparison.Ordinal) + 1, Vs).Hover;
-
-        Assert.NotNull(hover);
-        Assert.Equal("str", hover.Text);
-    }
-
-    [Fact]
-    public void Hover_NativeReturnIdentifiers_StayCompatible()
-    {
-        const string text = """
-            def as_str() -> str:
-                return "x"
-            def as_bool() -> bool:
-                return True
-            a = as_str()
-            b = as_bool()
-            """;
-
-        var strHover = VsService().Analyze(text, text.IndexOf("a =", StringComparison.Ordinal) + 1, Vs).Hover;
-        var boolHover = VsService().Analyze(text, text.IndexOf("b =", StringComparison.Ordinal) + 1, Vs).Hover;
-
-        Assert.Equal("str", strHover?.Text);
-        Assert.Equal("bool", boolHover?.Text);
-    }
-
-    [Fact]
-    public void Insight_UnclosedHeader_DoesNotHideLaterFunction()
-    {
-        const string text = """
-            def broken(clip
-            def good(clip, radius=2):
-                return clip
-            good(
-            """;
-
-        var insight = VsService().Analyze(text, text.Length, Vs).Insight;
-
-        Assert.NotNull(insight);
-        Assert.Equal("good", insight.Overloads[0].Name);
-        Assert.Contains("radius=2", insight.Overloads[0].Signature);
-    }
-
-    [Fact]
-    public void Insight_ImportedUnclosedHeader_DoesNotHideLaterFunction()
-    {
-        const string helper = """
-            def broken(clip
-            def Filter(clip, radius=2):
-                return clip
-            """;
-        var service = VsService(Includes(Read));
-        const string text = "from helper import Filter\nFilter(";
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
-
-        var insight = service.Analyze(text, text.Length, Vs).Insight;
-
-        Assert.NotNull(insight);
-        Assert.Equal("Filter", insight.Overloads[0].Name);
-    }
-
-    [Fact]
-    public void Insight_MismatchedDelimiter_ClosesCall()
-    {
-        const string text = "core.std.Crop([0),\n";
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Null(reply.Insight);
-    }
-
-    [Fact]
-    public void Insight_MismatchedDelimiter_AllowsLaterStatement()
-    {
-        const string text = """
-            core.std.Crop([0)
-            x = 1
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Null(reply.Insight);
-    }
-
-    [Fact]
     public void Analyze_MismatchedDelimiter_StillBindsClip()
     {
         const string text = """
@@ -1141,11 +726,23 @@ public class VapourSynthLanguageTests
         Assert.DoesNotContain(reply.Items, x => x.InsertionText == "width");
     }
 
-    [Fact]
-    public void Analyze_CoreAnnotation_OffersCoreMembers()
+    [Theory]
+    [InlineData("def f(c: Core):\n    c.", TestDisplayName = "Analyze_CoreAnnotation_OffersCoreMembers")]
+    [InlineData("c = vs.get_core()\nc.", TestDisplayName = "Analyze_GetCoreCall_KeepsCore")]
+    [InlineData("""
+        def make() -> vs.Core:
+            return core
+        c = make()
+        c.
+        """, TestDisplayName = "Analyze_CoreReturn_OffersCoreMembers")]
+    [InlineData("""
+        core
+        state = {}
+        del state["core"]
+        core.
+        """, TestDisplayName = "Analyze_DeletedSubscript_DoesNotUnbindCore")]
+    public void Analyze_CoreValue_OffersCoreMembers(string text)
     {
-        const string text = "def f(c: Core):\n    c.";
-
         var reply = VsService().Analyze(text, text.Length, Vs);
 
         Assert.Contains(reply.Items, x => x.InsertionText == "num_threads");
@@ -1162,17 +759,6 @@ public class VapourSynthLanguageTests
     }
 
     [Fact]
-    public void Insight_QueryVideoFormat_ShowsParameters()
-    {
-        const string text = "core.query_video_format(";
-
-        var insight = VsService().Analyze(text, text.Length, Vs).Insight;
-
-        Assert.NotNull(insight);
-        Assert.Contains(insight.Overloads[0].Parameters!, x => x.Contains("subsampling_w", StringComparison.Ordinal));
-    }
-
-    [Fact]
     public void Analyze_QueriedFormat_OffersMembers()
     {
         const string text = "fmt = core.query_video_format(vs.YUV, vs.INTEGER, 8)\nfmt.";
@@ -1183,134 +769,25 @@ public class VapourSynthLanguageTests
         Assert.Contains(reply.Items, x => x.InsertionText == "name");
     }
 
-    [Fact]
-    public void Analyze_CopiedFrame_OffersMembers()
+    [Theory]
+    [InlineData("frame = core.std.BlankClip().get_frame(0).copy()\nframe.", TestDisplayName = "Analyze_CopiedFrame_OffersMembers")]
+    [InlineData("""
+        source = core.std.BlankClip()
+        with source.get_frame(0) as frame:
+            frame.
+        """, TestDisplayName = "Analyze_FrameWithAlias_OffersFrameMembers")]
+    [InlineData("""
+        source = core.std.BlankClip()
+        def f():
+            with source.get_frame(0) as first, first.copy() as second:
+                second.
+        """, TestDisplayName = "Analyze_ChainedWithAlias_OffersFrameMembers")]
+    public void Analyze_FrameValue_OffersFrameMembers(string text)
     {
-        const string text = "frame = core.std.BlankClip().get_frame(0).copy()\nframe.";
-
         var reply = VsService().Analyze(text, text.Length, Vs);
 
         Assert.Contains(reply.Items, x => x.InsertionText == "copy");
         Assert.Contains(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Insight_DirectFunctionAlias_KeepsOverload()
-    {
-        const string text = """
-            crop = core.std.Crop
-            crop(
-            """;
-
-        var insight = VsService().Analyze(text, text.Length, Vs).Insight;
-
-        Assert.NotNull(insight);
-        Assert.Equal("core.std.Crop", insight.Overloads[0].Name);
-    }
-
-    [Fact]
-    public void Analyze_DirectFunctionAlias_KeepsReturnType()
-    {
-        const string text = """
-            crop = core.std.Crop
-            clip = crop(core.std.BlankClip(), 0, 0, 0, 0)
-            clip.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Insight_ImportedFunctionAlias_PreservesIdentity()
-    {
-        const string helper = "def Filter(clip, radius=2):\n    return clip\n";
-        var service = VsService(Includes(Read));
-        const string text = """
-            import helper
-            alias = helper.Filter
-            alias(
-            """;
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
-
-        var insight = service.Analyze(text, text.Length, Vs).Insight;
-
-        Assert.NotNull(insight);
-        Assert.Equal("Filter", insight.Overloads[0].Name);
-        Assert.Contains("radius=2", insight.Overloads[0].Signature);
-    }
-
-    [Fact]
-    public void Insight_ImportedAlias_OverridesLocalFunction()
-    {
-        const string helper = "def Filter(clip, radius=2):\n    return clip\n";
-        var service = VsService(Includes(Read));
-        const string text = """
-            def Filter(x):
-                return x
-            import helper
-            alias = helper.Filter
-            alias(
-            """;
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
-
-        var insight = service.Analyze(text, text.Length, Vs).Insight;
-
-        Assert.NotNull(insight);
-        Assert.Contains("radius=2", insight.Overloads[0].Signature);
-    }
-
-    [Fact]
-    public void Insight_HostFunctionAlias_PreservesIdentity()
-    {
-        const string text = """
-            def query_video_format():
-                return 1
-            fmt = core.query_video_format
-            fmt(
-            """;
-
-        var insight = VsService().Analyze(text, text.Length, Vs).Insight;
-
-        Assert.NotNull(insight);
-        Assert.Contains("subsampling_w", insight.Overloads[0].Signature);
-    }
-
-    [Fact]
-    public void Insight_ReboundAlias_KeepsOriginalFunction()
-    {
-        const string text = """
-            def Filter(clip, radius=2):
-                return clip
-            alias = Filter
-            def Filter(x):
-                return x
-            alias(
-            """;
-
-        var insight = VsService().Analyze(text, text.Length, Vs).Insight;
-
-        Assert.NotNull(insight);
-        Assert.Contains("radius=2", insight.Overloads[0].Signature);
-    }
-
-    [Fact]
-    public void Insight_UnknownReturnCall_DoesNotRemainCallable()
-    {
-        const string text = """
-            def get_number():
-                return 1
-            result = get_number()
-            result(
-            """;
-
-        var insight = VsService().Analyze(text, text.Length, Vs).Insight;
-
-        Assert.True(insight == null || insight.Overloads.All(x => x.Name != "get_number"));
     }
 
     [Theory]
@@ -1331,61 +808,22 @@ public class VapourSynthLanguageTests
         Assert.Contains(reply.Items, x => x.InsertionText == "width");
     }
 
-    [Fact]
-    public void Analyze_NotExpression_IsNotVideoNode()
+    [Theory]
+    [InlineData("""
+        source.
+        core.std.
+        """, TestDisplayName = "Analyze_UnfinishedMember_DoesNotCaptureNextStatement")]
+    [InlineData("""
+        broken = ([0)
+        source.
+        core.std.
+        """, TestDisplayName = "Analyze_RecoveredBracketMismatch_DoesNotCaptureNextStatement")]
+    public void Analyze_BrokenStatement_RecoversOnNextLine(string text)
     {
-        const string text = """
-            source = core.std.BlankClip()
-            result = not source
-            result.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_IdentityExpression_IsNotVideoNode()
-    {
-        const string text = """
-            source = core.std.BlankClip()
-            result = source is source
-            result.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_UnfinishedMember_DoesNotCaptureNextStatement()
-    {
-        const string text = """
-            source.
-            core.std.
-            """;
-
         var reply = VsService().Analyze(text, text.Length, Vs);
 
         Assert.Contains(reply.Items, x => x.InsertionText == "Crop");
         Assert.Contains(reply.Items, x => x.InsertionText == "BlankClip");
-    }
-
-    [Fact]
-    public void Insight_BoundAudioFilterOnVideo_IsRejected()
-    {
-        const string text = """
-            clip = core.std.BlankClip()
-            clip.std.AudioTrim(
-            """;
-
-        var insight = VsService().Analyze(text, text.Length, Vs).Insight;
-
-        Assert.True(insight == null || insight.Overloads.All(x => x.Name != "core.std.AudioTrim"));
     }
 
     [Fact]
@@ -1404,110 +842,6 @@ public class VapourSynthLanguageTests
     }
 
     [Fact]
-    public void Insight_BoundAudioFilterAlias_IsRejected()
-    {
-        const string text = """
-            clip = core.std.BlankClip()
-            fn = clip.std.AudioTrim
-            fn(
-            """;
-
-        var insight = VsService().Analyze(text, text.Length, Vs).Insight;
-
-        Assert.True(insight == null || insight.Overloads.All(x => x.Name != "core.std.AudioTrim"));
-    }
-
-    [Fact]
-    public void Analyze_GroupedMultilineExpression_KeepsNodeType()
-    {
-        const string text = """
-            source = (core.std.BlankClip()
-            .std.Crop(left=2))
-            source.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_RecoveredBracketMismatch_DoesNotCaptureNextStatement()
-    {
-        const string text = """
-            broken = ([0)
-            source.
-            core.std.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "Crop");
-        Assert.Contains(reply.Items, x => x.InsertionText == "BlankClip");
-    }
-
-    [Fact]
-    public void Analyze_IndexedWidth_DoesNotKeepClipType()
-    {
-        const string text = """
-            source = core.std.BlankClip()
-            result = source.width[0]
-            result.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_IndexedUnknownMember_DoesNotKeepClipType()
-    {
-        const string text = """
-            source = core.std.BlankClip()
-            result = source.unknown[0]
-            result.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_GroupedMultilineArithmetic_KeepsNodeType()
-    {
-        const string text = """
-            source = (core.std
-            .BlankClip() * 2)
-            source.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_UnknownCallAssignment_KeepsClip()
-    {
-        const string text = """
-            clip = core.std.BlankClip()
-            clip = FrameRateConverter(clip, preset="faster")
-            clip.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
     public void Analyze_MemberAccessBeforeRebind_OffersClip()
     {
         const string text = """
@@ -1523,122 +857,23 @@ public class VapourSynthLanguageTests
         Assert.Contains(reply.Items, x => x.InsertionText == "width");
     }
 
-    [Fact]
-    public void Analyze_ChainedRebinding_InvalidatesNodeType()
+    [Theory]
+    [InlineData("""
+        def core() -> vs.VideoNode:
+            return None
+        source = core()
+        source.
+        """, TestDisplayName = "Analyze_UserFunctionNamedCore_ShadowsPredefinedAlias")]
+    [InlineData("""
+        def process(core: vs.VideoNode):
+            core.
+        """, TestDisplayName = "Analyze_CoreParameter_ShadowsPredefinedAlias")]
+    public void Analyze_UserNamedCore_ShadowsPredefinedAlias(string text)
     {
-        const string text = """
-            source = core.std.BlankClip()
-            other = source
-            source = other = 3
-            other.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_DeletedName_InvalidatesNodeType()
-    {
-        const string text = """
-            source = core.std.BlankClip()
-            del source
-            source.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_LoopTarget_InvalidatesNodeType()
-    {
-        const string text = """
-            source = core.std.BlankClip()
-            for source in items:
-                pass
-            source.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Insight_ClassBinding_InvalidatesFunction()
-    {
-        const string text = """
-            def Filter(clip) -> vs.VideoNode:
-                return clip
-            class Filter:
-                pass
-            Filter(
-            """;
-
-        var insight = VsService().Analyze(text, text.Length, Vs).Insight;
-
-        Assert.True(insight == null || insight.Overloads.All(x => x.Name != "Filter"));
-    }
-
-    [Fact]
-    public void Analyze_UserFunctionNamedCore_ShadowsPredefinedAlias()
-    {
-        const string text = """
-            def core() -> vs.VideoNode:
-                return None
-            source = core()
-            source.
-            """;
-
         var reply = VsService().Analyze(text, text.Length, Vs);
 
         Assert.Contains(reply.Items, x => x.InsertionText == "std");
         Assert.DoesNotContain(reply.Items, x => x.InsertionText == "num_threads");
-    }
-
-    [Fact]
-    public void Insight_AliasedUserCore_KeepsFunction()
-    {
-        const string text = """
-            def core() -> vs.VideoNode:
-                return None
-            make = core
-            make(
-            """;
-
-        var insight = VsService().Analyze(text, text.Length, Vs).Insight;
-
-        Assert.NotNull(insight);
-        Assert.Equal("core", insight.Overloads[0].Name);
-    }
-
-    [Fact]
-    public void Analyze_CarriageReturnLineComment_DoesNotSuppressRest()
-    {
-        const string text = "source = core.std.BlankClip()\r# comment\rother = source\rother.";
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_CoreReturn_OffersCoreMembers()
-    {
-        const string text = """
-            def make() -> vs.Core:
-                return core
-            c = make()
-            c.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "num_threads");
     }
 
     [Fact]
@@ -1656,118 +891,20 @@ public class VapourSynthLanguageTests
         Assert.Contains(reply.Items, x => x.InsertionText == "replace");
     }
 
-    [Fact]
-    public void Insight_FormatReplace_ShowsParameters()
-    {
-        const string text = "fmt = core.query_video_format(vs.YUV, vs.INTEGER, 8)\nfmt.replace(";
-
-        var insight = VsService().Analyze(text, text.Length, Vs).Insight;
-
-        Assert.NotNull(insight);
-        Assert.Contains(insight.Overloads[0].Parameters!, x => x.Contains("color_family", StringComparison.Ordinal));
-        Assert.Contains(insight.Overloads[0].Parameters!, x => x.Contains("bits_per_sample", StringComparison.Ordinal));
-    }
-
-    [Fact]
-    public void Analyze_VideoNodeAlias_TypesParameter()
-    {
-        const string text = """
-            from vapoursynth import VideoNode as Node
-            def f(clip: Node):
-                clip.
-            """;
-
-        var reply = VsService().Analyze(text, text.LastIndexOf('.') + 1, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_FrameWithAlias_OffersFrameMembers()
-    {
-        const string text = """
-            source = core.std.BlankClip()
-            with source.get_frame(0) as frame:
-                frame.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "copy");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_DeletedSubscript_DoesNotUnbindCore()
-    {
-        const string text = """
-            core
-            state = {}
-            del state["core"]
-            core.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "num_threads");
-    }
-
-    [Fact]
-    public void Analyze_DeletedClipInSubscript_KeepsNodeType()
-    {
-        const string text = """
-            source = core.std.BlankClip()
-            del entries[source]
+    [Theory]
+    [InlineData("""
+        from vapoursynth import VideoNode as Node
+        def f(clip: Node):
+            clip.
+        """, TestDisplayName = "Analyze_VideoNodeAlias_TypesParameter")]
+    [InlineData("""
+        from vapoursynth import VideoNode as Node
+        def f():
+            source: Node
             source.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_LoopSubscriptTarget_KeepsNodeType()
+        """, TestDisplayName = "Analyze_AnnotationAlias_TypesLocal")]
+    public void Analyze_TypeAlias_TypesName(string text)
     {
-        const string text = """
-            source = core.std.BlankClip()
-            for mapping[source] in things:
-                pass
-            source.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_DeletedLocal_ShadowsOuterBinding()
-    {
-        const string text = """
-            source = core.std.BlankClip()
-            def f():
-                source: int
-                del source
-                source.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_AnnotationAlias_TypesLocal()
-    {
-        const string text = """
-            from vapoursynth import VideoNode as Node
-            def f():
-                source: Node
-                source.
-            """;
-
         var reply = VsService().Analyze(text, text.LastIndexOf('.') + 1, Vs);
 
         Assert.Contains(reply.Items, x => x.InsertionText == "std");
@@ -1781,10 +918,8 @@ public class VapourSynthLanguageTests
             def Filter() -> Node:
                 return None
             """;
-        var service = VsService(Includes(Read));
+        var service = VsService(Includes("helper", helper));
         const string text = "from helper import Filter\nclip = Filter()\nclip.";
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
 
         var reply = service.Analyze(text, text.Length, Vs);
 
@@ -1819,22 +954,6 @@ public class VapourSynthLanguageTests
 
         Assert.Contains(reply.Items, x => x.InsertionText == "copy");
         Assert.DoesNotContain(reply.Items, x => x.InsertionText.Contains("pass", StringComparison.Ordinal));
-    }
-
-    [Fact]
-    public void Analyze_ChainedWithAlias_OffersFrameMembers()
-    {
-        const string text = """
-            source = core.std.BlankClip()
-            def f():
-                with source.get_frame(0) as first, first.copy() as second:
-                    second.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "copy");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
     }
 
     [Fact]
@@ -1886,57 +1005,6 @@ public class VapourSynthLanguageTests
     }
 
     [Fact]
-    public void Analyze_LocalFunction_ShadowsGlobalScalar()
-    {
-        const string text = """
-            Filter = 2
-            def f(clip):
-                def Filter(clip) -> vs.VideoNode:
-                    return clip
-                result = Filter(clip)
-                result.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_LocalImport_ShadowsGlobalScalar()
-    {
-        const string helper = "def Filter(clip) -> vs.VideoNode:\n    return clip\n";
-        var service = VsService(Includes(Read));
-        const string text = """
-            Filter = 2
-            def f(clip):
-                from helper import Filter
-                result = Filter(clip)
-                result.
-            """;
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
-
-        var reply = service.Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_AssignedAnnotatedParameter_KeepsType()
-    {
-        const string text = """
-            def process(source: vs.VideoNode):
-                target = source
-                target.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
     public void Analyze_AssignedFrameParameter_KeepsType()
     {
         const string text = """
@@ -1948,108 +1016,6 @@ public class VapourSynthLanguageTests
         var reply = VsService().Analyze(text, text.Length, Vs);
 
         Assert.Contains(reply.Items, x => x.InsertionText == "copy");
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_CoreParameter_ShadowsPredefinedAlias()
-    {
-        const string text = """
-            def process(core: vs.VideoNode):
-                core.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "num_threads");
-    }
-
-    [Fact]
-    public void Analyze_HeaderDefault_UsesEnclosingScope()
-    {
-        const string text = """
-            source = core.std.BlankClip()
-            def process(source: int, other=source):
-                other.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_HeaderReturnAlias_UsesEnclosingScope()
-    {
-        const string text = """
-            from vapoursynth import VideoNode as Node
-            def process(Node: int) -> Node:
-                return None
-            clip = process()
-            clip.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_ParameterSharingFunctionName_KeepsInference()
-    {
-        const string text = """
-            def clip(clip: vs.VideoNode):
-                target = clip
-                target.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_ParenthesizedUnpacking_InvalidatesType()
-    {
-        const string text = """
-            source = core.std.BlankClip()
-            (source, other) = get_pair()
-            source.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_StarredUnpacking_InvalidatesType()
-    {
-        const string text = """
-            source = core.std.BlankClip()
-            source, *other = get_pair()
-            source.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_ExceptAlias_InvalidatesPreviousType()
-    {
-        const string text = """
-            source = core.std.BlankClip()
-            try:
-                pass
-            except Exception as source:
-                source.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
         Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
     }
 
@@ -2087,112 +1053,16 @@ public class VapourSynthLanguageTests
     }
 
     [Fact]
-    public void Analyze_MultiplyAssign_KeepsClipMembers()
+    public void Analyze_ConditionalKeywordInsideTripleQuotedString_KeepsNode()
     {
-        const string text = """
-            clip = core.std.BlankClip()
-            clip *= 2
-            clip.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_GroupedSingleTarget_InfersRhs()
-    {
-        const string text = "(clip) = core.std.BlankClip()\nclip.";
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_AsyncDef_DoesNotLeakLocals()
-    {
-        const string text = """
-            async def f():
-                source = core.std.BlankClip()
-            source.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_AsyncDefBody_KeepsLocals()
-    {
-        const string text = """
-            async def f():
-                source = core.std.BlankClip()
-                source.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_NestedGroupedAssignment_InfersRhs()
-    {
-        const string text = "((clip)) = core.std.BlankClip()\nclip.";
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_SpacedGroupedAssignment_InfersRhs()
-    {
-        const string text = "( (clip) ) = core.std.BlankClip()\nclip.";
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_ConditionalSameBranchTypes_KeepsNode()
-    {
-        const string text = """
-            left = core.std.BlankClip()
-            right = core.std.BlankClip()
-            result = left if enabled else right
+        const string text = """"
+            result = unknown_name if """a "else missing" z""" else core.std.BlankClip()
             result.
-            """;
+            """";
 
         var reply = VsService().Analyze(text, text.Length, Vs);
 
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
         Assert.Contains(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_ConditionalMixedBranchTypes_StaysUnknown()
-    {
-        const string text = """
-            left = core.std.BlankClip()
-            result = left if enabled else 1
-            result.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "width");
     }
 
     [Fact]
@@ -2218,21 +1088,6 @@ public class VapourSynthLanguageTests
 
         Assert.Contains(reply.Items, x => x.InsertionText == "std");
         Assert.Contains(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_OsPathJoin_IsString()
-    {
-        const string text = """
-            import os
-            src = os.path.join(base, "Motion Estimation Torture Clip.avi")
-            src.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "width");
     }
 
     [Fact]
@@ -2270,48 +1125,6 @@ public class VapourSynthLanguageTests
     }
 
     [Fact]
-    public void Analyze_GetCoreCall_KeepsCore()
-    {
-        const string text = "c = vs.get_core()\nc.";
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-    }
-
-    [Fact]
-    public void Analyze_BrokenInputBeforeAsyncDef_RecoversFunction()
-    {
-        const string text = """
-            broken = (
-            async def good():
-                clip = core.std.BlankClip()
-                clip.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.Contains(reply.Items, x => x.InsertionText == "std");
-        Assert.Contains(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
-    public void Analyze_AsyncDefCall_StaysUnknown()
-    {
-        const string text = """
-            async def load() -> vs.VideoNode:
-                return core.std.BlankClip()
-            result = load()
-            result.
-            """;
-
-        var reply = VsService().Analyze(text, text.Length, Vs);
-
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
-        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "width");
-    }
-
-    [Fact]
     public void Analyze_ImportedAsyncDefCall_StaysUnknown()
     {
         const string helper = """
@@ -2323,9 +1136,7 @@ public class VapourSynthLanguageTests
             result = load()
             result.
             """;
-        var service = VsService(Includes(Read));
-        IncludeFile? Read(string specifier, string? _) =>
-            specifier == "helper" ? new IncludeFile("/plugins/helper.py", helper) : null;
+        var service = VsService(Includes("helper", helper));
 
         var reply = service.Analyze(text, text.Length, Vs);
 
@@ -2345,5 +1156,84 @@ public class VapourSynthLanguageTests
         Assert.True(timer.Elapsed.TotalSeconds < 1);
         Assert.DoesNotContain(reply.Items, x => x.InsertionText == "std");
         Assert.DoesNotContain(reply.Items, x => x.InsertionText == "width");
+    }
+
+    [Fact]
+    public void Analyze_FunctionBodyBeforeModuleRebind_UsesEarlierType()
+    {
+        const string text = """
+            x = core.std.BlankClip()
+            def process():
+                y = x
+                y.
+            x = 1
+            """;
+        var caret = text.IndexOf("y.", StringComparison.Ordinal) + 2;
+
+        var reply = VsService().Analyze(text, caret, Vs);
+
+        Assert.Contains(reply.Items, x => x.InsertionText == "set_output");
+    }
+
+    [Fact]
+    public void Analyze_FunctionBody_CallsLaterDeclaration()
+    {
+        const string text = """
+            def process():
+                y = make()
+                y.
+            def make() -> vs.VideoNode:
+                return clip
+            """;
+        var caret = text.IndexOf("y.", StringComparison.Ordinal) + 2;
+
+        var reply = VsService().Analyze(text, caret, Vs);
+
+        Assert.Contains(reply.Items, x => x.InsertionText == "set_output");
+    }
+
+    [Fact]
+    public void Analyze_LocalBeforeSameNamedDeclaration_ListsAndDescribesValue()
+    {
+        const string text = """
+            def process():
+                value = core.std.BlankClip()
+                value
+                def value(): pass
+            """;
+        var caret = text.IndexOf("value\n", StringComparison.Ordinal) + 3;
+
+        var reply = VsService().Analyze(text, caret, Vs);
+
+        Assert.Equal("VideoNode", reply.Hover?.Text);
+        Assert.Contains(reply.Items, x => x is { InsertionText: "value", Kind: SymbolKind.Local });
+    }
+
+    [Theory]
+    [InlineData("clip is None")]
+    [InlineData("clip is not None")]
+    [InlineData("clip in items")]
+    [InlineData("clip not in items")]
+    [InlineData("clip == None")]
+    public void Analyze_ComparisonAssignment_ClearsClip(string comparison)
+    {
+        var text = "clip = core.std.BlankClip()\nclip = " + comparison + "\nclip.";
+
+        var reply = VsService().Analyze(text, text.Length, Vs);
+
+        Assert.DoesNotContain(reply.Items, x => x.InsertionText == "set_output");
+    }
+
+    [Theory]
+    [InlineData("core.std.BlankClip(clip if clip is not None else None)")]
+    [InlineData("clip if clip is not None else core.std.BlankClip()")]
+    [InlineData("core.std.Crop(clip, left=(1 in items))")]
+    public void Analyze_ComparisonInsideExpression_KeepsClip(string expression)
+    {
+        var text = "clip = core.std.BlankClip()\nclip = " + expression + "\nclip.";
+
+        var reply = VsService().Analyze(text, text.Length, Vs);
+
+        Assert.Contains(reply.Items, x => x.InsertionText == "set_output");
     }
 }

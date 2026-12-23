@@ -4,6 +4,7 @@ using AvaloniaEdit;
 using AvaloniaEdit.CodeCompletion;
 using AvaloniaEdit.Search;
 using HanumanInstitute.ScriptAssist.AvaloniaEdit;
+using HanumanInstitute.SynthMultiViewer.Helpers;
 using Splat;
 
 namespace HanumanInstitute.SynthMultiViewer.Controls;
@@ -80,7 +81,7 @@ public partial class BindableTextEditor : IAssistSession
             return null;
         }
 
-        return factory.Create(ScriptKind.ToString());
+        return factory.Create(ScriptKind.ToLanguage());
     }
 
     /// <inheritdoc />

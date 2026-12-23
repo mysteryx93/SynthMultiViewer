@@ -3,7 +3,7 @@ namespace HanumanInstitute.AviSynthApi;
 /// <summary>
 /// Reports an error returned by AviSynth.
 /// </summary>
-public sealed class AvsException : Exception
+public class AvsException : Exception
 {
     /// <summary>
     /// Initializes an exception with the AviSynth error message.

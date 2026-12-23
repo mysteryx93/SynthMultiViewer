@@ -150,7 +150,7 @@ public class AppSettingsProviderTests
     private static AppSettingsProvider CreateProvider(IFileSystemService files) =>
         new(new SerializationService(files), new FixedAppPath(ConfigPath));
 
-    private sealed class FixedAppPath : IAppPathService
+    private class FixedAppPath : IAppPathService
     {
         public FixedAppPath(string path) => ConfigFile = path;
 

@@ -753,6 +753,7 @@ public class MainViewModelTests : ViewerTestsBase
         var model = Workspace;
         await model.New.Execute();
         encode.Bind(model.SelectedItem);
+        encode.Destination = "/videos/output.mkv";
         var closed = false;
         encode.RequestClose += OnClose;
         void OnClose(object? sender, EventArgs e) => closed = true;
@@ -830,8 +831,8 @@ public class MainViewModelTests : ViewerTestsBase
         var explorer = Assert.IsType<FunctionsExplorerViewModel>(manager.LastShown);
         var n = 0;
         var languages = new Mock<IScriptLanguageFactory>();
-        languages.Setup(f => f.BrowseAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>(),
-                It.IsAny<string?>(), It.IsAny<IReadOnlyList<string>?>()))
+        languages.Setup(f => f.BrowseAsync(It.IsAny<ScriptLanguage>(), It.IsAny<string>(), It.IsAny<CancellationToken>(),
+                It.IsAny<string?>()))
             .Returns(() =>
             {
                 n++;

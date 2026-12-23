@@ -14,55 +14,16 @@ internal static class VapourSynthMembers
         {
             return Root(keywords, bindings);
         }
-        var script = VapourSynthTypes.ScriptOf(type);
-        if (script != null)
+        if (Declared(type, bindings) is not { } members)
         {
-            return bindings.ScriptModules.TryGetValue(script, out var members) ? DisplayAll(members) : [];
+            return VapourSynthTypes.NamespaceOf(type) is not { } ns ? [] :
+                VapourSynthTypes.IsBound(type) ? index.Functions(ns, true, VapourSynthTypes.BoundNode(type)) :
+                index.Functions(ns, false);
         }
 
-        var typeName = TypeNameMembers(type);
-        if (typeName != null)
-        {
-            return typeName;
-        }
-        if (type == VapourSynthTypes.Module)
-        {
-            return VapourSynthHostTypes.ModuleMembers;
-        }
-        if (type == VapourSynthTypes.Core)
-        {
-            return Concat(VapourSynthHostTypes.CoreMembers, index.Namespaces);
-        }
-        if (type == VapourSynthTypes.VideoNode)
-        {
-            return Concat(VapourSynthHostTypes.VideoNodeMembers, index.BoundNamespaces(type));
-        }
-        if (type == VapourSynthTypes.AudioNode)
-        {
-            return Concat(VapourSynthHostTypes.AudioNodeMembers, index.BoundNamespaces(type));
-        }
-        if (type == VapourSynthTypes.Format)
-        {
-            return VapourSynthHostTypes.FormatMembers;
-        }
-        if (type == VapourSynthTypes.VideoFrame)
-        {
-            return VapourSynthHostTypes.VideoFrameMembers;
-        }
-
-        var prelude = VapourSynthPythonPrelude.Members(type);
-        if (prelude != null)
-        {
-            return prelude;
-        }
-
-        var ns = VapourSynthTypes.NamespaceOf(type);
-        if (ns != null)
-        {
-            return index.Functions(ns, VapourSynthTypes.IsBound(type),
-                VapourSynthTypes.IsBound(type) ? VapourSynthTypes.BoundNode(type) : default);
-        }
-        return [];
+        return type == VapourSynthTypes.Core ? Concat(members, index.Namespaces) :
+            VapourSynthTypes.IsNode(type) ? Concat(members, index.BoundNamespaces(type)) :
+            VapourSynthTypes.ScriptOf(type) != null ? DisplayAll(members) : members;
     }
 
     /// <summary>
@@ -77,84 +38,39 @@ internal static class VapourSynthMembers
             return null;
         }
 
-        if (receiver.IsRoot)
+        if (Declared(receiver, bindings) is not { } members)
         {
-            foreach (var symbol in bindings.BufferSymbols)
-            {
-                if (symbol.Name.Equals(name, StringComparison.Ordinal))
-                {
-                    return symbol;
-                }
-            }
-
-            return bindings.Names.ContainsKey(name)
-                ? new(name, null, SymbolKind.Local)
-                : null;
+            return VapourSynthTypes.NamespaceOf(receiver) is not { } ns ? null :
+                VapourSynthTypes.IsBound(receiver) ? index.FindFunction(ns, name, true, VapourSynthTypes.BoundNode(receiver)) :
+                index.FindFunction(ns, name, false);
         }
 
-        var script = VapourSynthTypes.ScriptOf(receiver);
-        if (script != null)
+        return Named(members, name) ?? (receiver == VapourSynthTypes.Core ? index.FindNamespace(name, false) :
+            VapourSynthTypes.IsNode(receiver) ? index.FindNamespace(name, true, receiver) : null);
+    }
+
+    // Selects the members a receiver declares itself. Plugin namespaces stay in the catalog index, so null
+    // means that only the index can answer.
+    private static IReadOnlyList<Symbol>? Declared(TypeRef type, DocumentBindings bindings)
+    {
+        if (VapourSynthTypes.ScriptOf(type) is { } script)
         {
-            return bindings.ScriptModules.TryGetValue(script, out var members)
-                ? Named(members, name)
-                : null;
+            return bindings.ScriptModules.TryGetValue(script, out var members) ? members : [];
         }
 
-        var typeName = TypeNameMembers(receiver);
-        if (typeName != null)
-        {
-            return Named(typeName, name);
-        }
-
-        if (receiver == VapourSynthTypes.Module)
-        {
-            return Named(VapourSynthHostTypes.ModuleMembers, name);
-        }
-
-        if (receiver == VapourSynthTypes.Core)
-        {
-            return Named(VapourSynthHostTypes.CoreMembers, name) ??
-                index.FindNamespace(name, false);
-        }
-
-        if (receiver == VapourSynthTypes.VideoNode)
-        {
-            return Named(VapourSynthHostTypes.VideoNodeMembers, name) ??
-                index.FindNamespace(name, true, receiver);
-        }
-
-        if (receiver == VapourSynthTypes.AudioNode)
-        {
-            return Named(VapourSynthHostTypes.AudioNodeMembers, name) ??
-                index.FindNamespace(name, true, receiver);
-        }
-
-        if (receiver == VapourSynthTypes.Format)
-        {
-            return Named(VapourSynthHostTypes.FormatMembers, name);
-        }
-
-        if (receiver == VapourSynthTypes.VideoFrame)
-        {
-            return Named(VapourSynthHostTypes.VideoFrameMembers, name);
-        }
-
-        var prelude = VapourSynthPythonPrelude.Members(receiver);
-        if (prelude != null)
-        {
-            return Named(prelude, name);
-        }
-
-        var ns = VapourSynthTypes.NamespaceOf(receiver);
-        return ns == null
-            ? null
-            : index.FindFunction(ns, name, VapourSynthTypes.IsBound(receiver),
-                VapourSynthTypes.IsBound(receiver) ? VapourSynthTypes.BoundNode(receiver) : default);
+        return TypeNameMembers(type) ?? (
+            type == VapourSynthTypes.Module ? VapourSynthHostTypes.ModuleMembers :
+            type == VapourSynthTypes.Core ? VapourSynthHostTypes.CoreMembers :
+            type == VapourSynthTypes.VideoNode ? VapourSynthHostTypes.VideoNodeMembers :
+            type == VapourSynthTypes.AudioNode ? VapourSynthHostTypes.AudioNodeMembers :
+            type == VapourSynthTypes.Format ? VapourSynthHostTypes.FormatMembers :
+            type == VapourSynthTypes.VideoFrame ? VapourSynthHostTypes.VideoFrameMembers :
+            VapourSynthPythonPrelude.Members(type));
     }
 
     private static IReadOnlyList<Symbol>? TypeNameMembers(TypeRef type)
     {
-        var snapshot = VapourSynthTypes.FunctionSymbol(type);
+        var snapshot = type.Callable;
         if (snapshot is not { Parameters: { Length: > 0 } names } ||
             snapshot.Kind is not (SymbolKind.Namespace or SymbolKind.Enum))
         {
@@ -170,18 +86,8 @@ internal static class VapourSynthMembers
         return items;
     }
 
-    private static Symbol? Named(IReadOnlyList<Symbol> symbols, string name)
-    {
-        foreach (var symbol in symbols)
-        {
-            if (symbol.Name.Equals(name, StringComparison.Ordinal))
-            {
-                return symbol;
-            }
-        }
-
-        return null;
-    }
+    private static Symbol? Named(IReadOnlyList<Symbol> symbols, string name) =>
+        BindingVisibility.Matching(symbols, name, StringComparer.Ordinal).FirstOrDefault();
 
     private static IReadOnlyList<Symbol> Root(IReadOnlyList<Symbol> keywords, DocumentBindings bindings)
     {
@@ -204,13 +110,10 @@ internal static class VapourSynthMembers
 
         foreach (var pair in bindings.Names)
         {
-            var function = VapourSynthTypes.FunctionSymbol(pair.Value);
+            var function = pair.Value.Callable;
             if (function != null)
             {
-                var display = VapourSynthTypes.ForDisplay(function);
-                items.Add(display.Name.Equals(pair.Key, StringComparison.Ordinal)
-                    ? display
-                    : display with { Name = pair.Key });
+                items.Add(VapourSynthTypes.DisplayAlias(function, pair.Key));
                 continue;
             }
 

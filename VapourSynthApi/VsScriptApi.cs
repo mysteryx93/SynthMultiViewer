@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace HanumanInstitute.VapourSynthApi;
 
-internal sealed class VsScriptApi
+internal class VsScriptApi
 {
     private readonly GetApiVersionDelegate _getApiVersion;
     private readonly GetVsApiDelegate _getVsApi;

@@ -10,7 +10,7 @@ namespace HanumanInstitute.ScriptAssist.AvaloniaEdit;
 /// <summary>
 /// Adapts a snapshot completion to AvaloniaEdit's live replacement segment.
 /// </summary>
-public sealed class CompletionData : ICompletionData
+internal class CompletionData : ICompletionData
 {
     private readonly CompletionItem _item;
     private readonly AssistTipSize _size;

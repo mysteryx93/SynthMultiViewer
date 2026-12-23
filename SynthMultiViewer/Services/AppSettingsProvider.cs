@@ -7,7 +7,7 @@ namespace HanumanInstitute.SynthMultiViewer.Services;
 /// <summary>
 /// Loads and saves application settings from the configured JSON file.
 /// </summary>
-public sealed class AppSettingsProvider : SettingsProviderBase<AppSettingsData>
+public class AppSettingsProvider : SettingsProviderBase<AppSettingsData>
 {
     private readonly IAppPathService _appPath;
 

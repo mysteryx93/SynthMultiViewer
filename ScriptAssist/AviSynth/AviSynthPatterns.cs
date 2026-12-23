@@ -19,17 +19,4 @@ internal static partial class AviSynthPatterns
 
     [GeneratedRegex(@"\s+")]
     public static partial Regex Whitespace();
-
-    /// <summary>
-    /// Turns AviSynth <c>\</c> line continuations into spaces of the same length.
-    /// </summary>
-    public static string JoinContinuations(string clean) => BufferLexer.JoinBackslashLines(clean);
-
-    /// <summary>
-    /// Masks comments and strings. <see cref="BufferLexer.Mask"/> joins <c>\</c> continuations first,
-    /// so a leading <c>\</c> still joins a statement when the next line sits inside a triple-quoted string.
-    /// </summary>
-    public static string Clean(string text, LexerOptions lexer, bool maskStrings = true,
-        CancellationToken token = default) =>
-        BufferLexer.Mask(text, lexer, maskStrings, token: token, trackLiterals: false).Code;
 }

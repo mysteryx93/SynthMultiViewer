@@ -3,7 +3,7 @@ namespace HanumanInstitute.SynthMultiViewer.ViewModels;
 /// <summary>
 /// A recently opened script shown on the empty-canvas start surface.
 /// </summary>
-public sealed class RecentFileItem(string path, string name)
+public class RecentFileItem(string path, string name)
 {
     /// <summary>
     /// Gets the full path used to reopen the script.

@@ -1,27 +1,38 @@
+using System.Collections.Immutable;
+
 namespace HanumanInstitute.ScriptAssist.VapourSynth;
 
 /// <summary>
 /// Catalog-driven VapourSynth profile: bound plugins, vs/core/VideoNode members, same-file types.
 /// </summary>
-public sealed class VapourSynthLanguage : ILanguage, IPreparedLanguage, IRefreshableLanguage, IContextHover
+internal class VapourSynthLanguage : ILanguage
 {
     private readonly IIncludeSource? _read;
+    private readonly IPackageDirectory? _directory;
+    private readonly InstalledPackageCache _packages = new();
+
     /// <summary>
     /// Gets Python-like comment and string rules.
     /// </summary>
-    private static LexerOptions LexerOptions { get; } = new()
+    internal static LexerOptions LexerOptions { get; } = new()
     {
         HashLineComments = true,
         SingleQuotes = true,
         TripleQuotes = true,
         StringEscapes = true,
-        PythonLineContinuations = true
+        PythonLineContinuations = true,
+        Lambdas = true
     };
 
     /// <summary>
-    /// Creates a profile that optionally follows Python imports through <paramref name="read"/>.
+    /// Creates a profile that optionally follows Python imports through <paramref name="read"/> and lists the
+    /// packages of <paramref name="directory"/> in the explorer.
     /// </summary>
-    public VapourSynthLanguage(IIncludeSource? read = null) => _read = read;
+    public VapourSynthLanguage(IIncludeSource? read = null, IPackageDirectory? directory = null)
+    {
+        _read = read;
+        _directory = directory;
+    }
 
     /// <inheritdoc />
     public LexerOptions Lexer => LexerOptions;
@@ -53,31 +64,31 @@ public sealed class VapourSynthLanguage : ILanguage, IPreparedLanguage, IRefresh
         new("core", null, SymbolKind.Keyword)
     ];
 
-    private IncludeCache Includes { get; } = new();
-
-    void IRefreshableLanguage.Invalidate() => Includes.Clear();
-
-    void IRefreshableLanguage.ReleaseDocument(string? documentPath) => Includes.Release(documentPath);
+    // Keep a large package and neighboring package lookups warm across explorer refreshes.
+    private IncludeCache<VapourSynthModuleParse> Includes { get; } = new(VapourSynthModuleGraph.PackageLookupLimit);
 
     /// <inheritdoc />
-    public DocumentBindings Bind(string text, IReadOnlyList<Symbol> catalog, CancellationToken token,
-        string? documentPath = null)
+    public void Invalidate()
     {
-        return VapourSynthBinder.Bind(PreparedDocument.Create(text, Lexer, token, this), catalog, Lexer, token,
-            documentPath, _read, Includes);
+        // Clearing packages last rejects any that were still loading from the previous includes.
+        Includes.Clear();
+        _packages.Clear();
     }
 
-    DocumentBindings IPreparedLanguage.Bind(PreparedDocument prepared, IReadOnlyList<Symbol> catalog,
-        CancellationToken token, string? documentPath) =>
-        VapourSynthBinder.Bind(prepared, catalog, Lexer, token, documentPath, _read, Includes);
+    /// <inheritdoc />
+    public void ReleaseDocument(string? documentPath) => Includes.Release(documentPath);
+
+    /// <inheritdoc />
+    public DocumentBindings Bind(PreparedDocument document, IReadOnlyList<Symbol> catalog, CancellationToken token,
+        string? documentPath = null) =>
+        VapourSynthBinder.Bind(document, catalog, Lexer, token, documentPath, _read, Includes);
 
     /// <inheritdoc />
     public string? ParameterName(string parameter) => ParameterNames.OfPython(parameter);
 
     /// <inheritdoc />
-    public IReadOnlyList<BrowseGroup> Browse(IReadOnlyList<Symbol> catalog, DocumentBindings bindings, string text,
-        CancellationToken token = default, string? documentPath = null,
-        IReadOnlyList<string>? extraPackages = null)
+    public IReadOnlyList<BrowseGroup> Browse(IReadOnlyList<Symbol> catalog, DocumentBindings bindings,
+        CancellationToken token, string? documentPath)
     {
         var groups = new List<BrowseGroup>();
         var index = VapourSynthCatalogIndex.Build(catalog);
@@ -113,8 +124,8 @@ public sealed class VapourSynthLanguage : ILanguage, IPreparedLanguage, IRefresh
             }
         }
 
-        AddInstalled(groups, bindings, imported, token, documentPath, extraPackages);
-        var local = Calls(bindings.BufferSymbols, ns: null, import: null, thisFile: true);
+        AddInstalled(groups, bindings, imported, token, documentPath);
+        var local = Calls(bindings.BufferSymbols, ns: null);
         if (local.Count > 0)
         {
             groups.Add(new("This file", local, Kind: BrowseGroupKind.Local));
@@ -123,6 +134,48 @@ public sealed class VapourSynthLanguage : ILanguage, IPreparedLanguage, IRefresh
         groups.Sort(CompareGroups);
         return groups;
     }
+
+    /// <inheritdoc />
+    public InsertionPlan? PlanInsert(BrowseFunction function, string text, int caret, DocumentBindings bindings,
+        IReadOnlyList<Symbol> catalog, CancellationToken token, string? documentPath)
+    {
+        if (LeadsTo(null))
+        {
+            return InsertionPlan.Create(function, caret);
+        }
+
+        // An import must not guess at unread imports or take over a name that the document uses for something else.
+        if (function.Origin.Import is not { } module || bindings.ImportReadsDeferred || IsBound(module, bindings.At(caret)))
+        {
+            return null;
+        }
+
+        var import = VapourSynthImports.Place(text, module);
+        return import.Offset <= caret && LeadsTo(import) ? InsertionPlan.Create(function, caret, import) : null;
+
+        // Reads the call from the document as the plan would leave it, then binds that document to resolve the call.
+        bool LeadsTo(TextInsertion? edit)
+        {
+            var offset = caret + (edit?.Text.Length ?? 0);
+            var changed = text.Insert(caret, function.InsertText);
+            changed = edit == null ? changed : changed.Insert(edit.Offset, edit.Text);
+            var prepared = PreparedDocument.Create(changed, Lexer, token, this);
+            return InsertedCall.Read(prepared, function.InsertText, offset, this, token) is { } callee &&
+                Reaches(function.Origin, Resolve(callee, Bind(prepared, catalog, token, documentPath).At(offset),
+                    VapourSynthCatalogIndex.Build(catalog)));
+        }
+    }
+
+    // Checks that a call found the declaration of the explorer row it was written for.
+    private static bool Reaches(BrowseOrigin origin, CallTarget target) => target.Declarations.Count > 0 && origin.Kind switch
+    {
+        BrowseOriginKind.Module => VapourSynthTypes.ScriptOf(target.Receiver) == origin.Module,
+        BrowseOriginKind.Document => target.Defined,
+        _ => VapourSynthTypes.NamespaceOf(target.Receiver) != null && !target.Bound
+    };
+
+    private static bool IsBound(string name, DocumentBindings bindings) =>
+        bindings.TryName(name, out _) || bindings.SymbolsNamed(name).Any();
 
     /// <inheritdoc />
     public TypeRef TypeOf(IReadOnlyList<PathSegment> segments, DocumentBindings bindings, IReadOnlyList<Symbol> catalog) =>
@@ -135,83 +188,52 @@ public sealed class VapourSynthLanguage : ILanguage, IPreparedLanguage, IRefresh
     /// <inheritdoc />
     public CallResolution? ResolveCall(IReadOnlyList<PathSegment> callee, DocumentBindings bindings, IReadOnlyList<Symbol> catalog)
     {
-        if (callee.Count == 0) { return null; }
-
-        var index = VapourSynthCatalogIndex.Build(catalog);
-        var name = callee[^1].Name;
-        IReadOnlyList<PathSegment> prefix = [];
-        if (callee.Count > 1)
+        if (callee.Count == 0)
         {
-            var copy = new PathSegment[callee.Count - 1];
-            for (var i = 0; i < copy.Length; i++)
-            {
-                copy[i] = callee[i];
-            }
-
-            prefix = copy;
+            return null;
         }
 
-        var receiver = VapourSynthTypeWalker.TypeOf(prefix, bindings, index);
-        if (callee.Count > 1)
-        {
-            var member = VapourSynthMembers.Find(receiver, name, bindings, index);
-            if (member == null || member.Kind != SymbolKind.Function)
-            {
-                return null;
-            }
-
-            return new()
-            {
-                Overloads = [VapourSynthTypes.ForDisplay(member)],
-                ImplicitReceiver = VapourSynthTypes.IsBound(receiver)
-            };
-        }
-
-        if (bindings.Names.TryGetValue(name, out var aliased))
-        {
-            var symbol = VapourSynthTypes.FunctionSymbol(aliased);
-            if (symbol != null)
-            {
-                return new()
-                {
-                    Overloads = [VapourSynthTypes.ForDisplay(symbol)],
-                    ImplicitReceiver = VapourSynthTypes.IsBoundFunction(aliased)
-                };
-            }
-        }
-
-        if (callee.Count == 1 && !bindings.Names.ContainsKey(name))
-        {
-            List<Symbol>? local = null;
-            foreach (var symbol in bindings.BufferSymbols)
-            {
-                if (symbol.Name.Equals(name, StringComparison.Ordinal) &&
-                    symbol.Kind == SymbolKind.Function)
-                {
-                    local ??= [];
-                    local.Add(VapourSynthTypes.ForDisplay(symbol));
-                }
-            }
-
-            if (local != null)
-            {
-                return new() { Overloads = local };
-            }
-        }
-
-        return null;
+        var target = Resolve(callee, bindings, VapourSynthCatalogIndex.Build(catalog));
+        Symbol[] overloads = [..target.Declarations
+            .Where(symbol => callee.Count == 1 || symbol.Kind == SymbolKind.Function)
+            .Select(VapourSynthTypes.ForDisplay)];
+        return overloads.Length > 0 ? new() { Overloads = overloads, ImplicitReceiver = target.Bound } : null;
     }
 
+    // Finds the declarations that a dotted name leads to, for call insight and explorer insertion.
+    private static CallTarget Resolve(IReadOnlyList<PathSegment> callee, DocumentBindings bindings,
+        VapourSynthCatalogIndex index)
+    {
+        var name = callee[^1].Name;
+        if (callee.Count == 1)
+        {
+            if (bindings.TryName(name, out var value))
+            {
+                return new(TypeRef.Root, value.Callable is { } callable ? [callable] : [], value.BoundReceiver);
+            }
+
+            Symbol[] functions = [..VisibleFunctions(bindings, name)];
+            return new(TypeRef.Root, functions, false, functions.Any(symbol =>
+                bindings.Scopes.Any(scope => scope.Start == symbol.Offset && scope.Enclosing == null)));
+        }
+
+        var receiver = VapourSynthTypeWalker.TypeOf([..callee.Take(callee.Count - 1)], bindings, index);
+        var member = VapourSynthMembers.Find(receiver, name, bindings, index);
+        return new(receiver, member == null ? [] : [member], VapourSynthTypes.IsBound(receiver));
+    }
+
+    // The declarations behind a callee, with the type they were found on, whether it supplies the first argument, and
+    // whether the document defines them at module level.
+    private readonly record struct CallTarget(TypeRef Receiver, IReadOnlyList<Symbol> Declarations, bool Bound,
+        bool Defined = false);
+
+    // Gets the callable declarations for a name in the active scope.
+    private static IEnumerable<Symbol> VisibleFunctions(DocumentBindings bindings, string name) =>
+        bindings.SymbolsNamed(name).Where(static symbol => symbol.Kind == SymbolKind.Function);
+
     /// <inheritdoc />
-    public HoverInfo? Hover(string code, CaretPath path, DocumentBindings bindings, IReadOnlyList<Symbol> catalog) =>
-        HoverCore(code, path, bindings, catalog, null);
-
-    HoverInfo? IContextHover.Hover(string code, CaretPath path, DocumentBindings bindings,
-        IReadOnlyList<Symbol> catalog, HoverContext? context) =>
-        HoverCore(code, path, bindings, catalog, context);
-
-    private HoverInfo? HoverCore(string code, CaretPath path, DocumentBindings bindings, IReadOnlyList<Symbol> catalog,
-        HoverContext? context)
+    public HoverInfo? Hover(string code, CaretPath path, DocumentBindings bindings, IReadOnlyList<Symbol> catalog,
+        CallWalk call)
     {
         if (path.Start >= path.End || path.End > code.Length)
         {
@@ -224,7 +246,7 @@ public sealed class VapourSynthLanguage : ILanguage, IPreparedLanguage, IRefresh
             return null;
         }
 
-        if (NamedArgumentHover.TryGet(code, path, name, this, Comparison, out var parameter, context))
+        if (NamedArgumentHover.TryGet(code, path, name, out var parameter, call))
         {
             return parameter == null ? null : TypeHover(name, path, ParameterType(parameter));
         }
@@ -235,91 +257,56 @@ public sealed class VapourSynthLanguage : ILanguage, IPreparedLanguage, IRefresh
             return null;
         }
 
-        var index = VapourSynthCatalogIndex.Build(catalog);
-        var memberType = VapourSynthTypeWalker.TypeOf(WithName(path.Segments, name), bindings, index);
         if (path.Segments.Count > 0)
         {
+            var index = VapourSynthCatalogIndex.Build(catalog);
             var receiver = VapourSynthTypeWalker.TypeOf(path.Segments, bindings, index);
             var symbol = VapourSynthMembers.Find(receiver, name, bindings, index);
-            if (symbol != null)
+            if (symbol?.Kind == SymbolKind.Function)
             {
-                var shown = symbol.Kind == SymbolKind.Function
-                    ? VapourSynthTypes.ForDisplay(symbol)
-                    : symbol;
-                var tip = shown.Tip;
-                if (!tip.HasValue() && symbol.Kind != SymbolKind.Function)
-                {
-                    tip = VapourSynthTypes.Display(memberType);
-                }
-
-                return TypeHover(name, path, tip);
+                return TypeHover(name, path, VapourSynthTypes.ForDisplay(symbol).Tip);
             }
 
-            return TypeHover(name, path, VapourSynthTypes.Display(memberType));
+            var tip = symbol?.Tip;
+            if (!tip.HasValue())
+            {
+                var memberType = VapourSynthTypeWalker.TypeOf(WithName(path.Segments, name), bindings, index);
+                tip = VapourSynthTypes.Display(memberType);
+            }
+
+            return TypeHover(name, path, tip);
         }
 
-        if (bindings.InFunctionHeader(path.Start) && IsFunctionName(name, path.Start, bindings))
+        var bound = bindings.TryName(name, out var typed);
+        if ((!bound || bindings.IsFunctionName(name, path.Start, Comparison)) &&
+            VisibleFunctions(bindings, name).FirstOrDefault() is { } function)
         {
-            foreach (var symbol in bindings.BufferSymbols)
-            {
-                if (symbol.Name.Equals(name, StringComparison.Ordinal) &&
-                    symbol.Kind == SymbolKind.Function)
-                {
-                    return TypeHover(name, path, VapourSynthTypes.ForDisplay(symbol).Tip);
-                }
-            }
+            return TypeHover(name, path, VapourSynthTypes.ForDisplay(function).Tip);
         }
 
-        if (!bindings.Names.ContainsKey(name))
-        {
-            foreach (var symbol in bindings.BufferSymbols)
-            {
-                if (symbol.Name.Equals(name, StringComparison.Ordinal) &&
-                    symbol.Kind == SymbolKind.Function)
-                {
-                    return TypeHover(name, path, VapourSynthTypes.ForDisplay(symbol).Tip);
-                }
-            }
-        }
-
-        if (bindings.Names.TryGetValue(name, out var typed))
-        {
-            var aliased = VapourSynthTypes.FunctionSymbol(typed);
-            if (aliased != null)
-            {
-                var display = VapourSynthTypes.ForDisplay(aliased);
-                var shown = display.Name.Equals(name, StringComparison.Ordinal)
-                    ? display
-                    : display with { Name = name };
-                return TypeHover(name, path, shown.Tip);
-            }
-
-            return TypeHover(name, path, new Symbol(name, null, SymbolKind.Local,
-                ReturnType: VapourSynthTypes.Display(typed)).Tip);
-        }
-
-        return null;
-    }
-
-    private static HoverInfo? TypeHover(string name, CaretPath path, string? type)
-    {
-        if (!type.HasValue() || type.Equals(name, StringComparison.Ordinal))
+        if (!bound)
         {
             return null;
         }
 
-        return new(type, path.Start, path.End - path.Start);
+        var shown = typed.Callable is { } alias ? VapourSynthTypes.DisplayAlias(alias, name) :
+            new Symbol(name, null, SymbolKind.Local, ReturnType: VapourSynthTypes.Display(typed));
+        return TypeHover(name, path, shown.Tip);
     }
+
+    private HoverInfo? TypeHover(string name, CaretPath path, string? type) =>
+        NamedArgumentHover.TypeHover(name, path, type, Comparison);
 
     private static string? ParameterType(string parameter)
     {
-        var key = ParameterNames.PythonType(parameter);
+        var parsed = ParameterNames.ReadPython(parameter);
+        var key = parsed.Type;
         if (!key.HasValue())
         {
             return null;
         }
 
-        var display = VapourSynthTypes.DisplayType(ParameterNames.OfPython(parameter), key);
+        var display = VapourSynthTypes.DisplayType(parsed.Keyword, key);
         if (display.HasValue() && display != key)
         {
             return display;
@@ -342,35 +329,18 @@ public sealed class VapourSynthLanguage : ILanguage, IPreparedLanguage, IRefresh
         return false;
     }
 
-    private static bool IsFunctionName(string name, int offset, DocumentBindings bindings)
-    {
-        foreach (var scope in bindings.Scopes)
-        {
-            if (offset >= scope.Start && offset < scope.HeaderEnd &&
-                scope.Name.Equals(name, StringComparison.Ordinal))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
     private void AddInstalled(List<BrowseGroup> groups, DocumentBindings bindings, HashSet<string> imported,
-        CancellationToken token, string? documentPath, IReadOnlyList<string>? extraPackages)
+        CancellationToken token, string? documentPath)
     {
         if (_read == null)
         {
             return;
         }
 
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var pair in bindings.Names)
-        {
-            seen.Add(pair.Key);
-        }
-
-        foreach (var name in Packages(extraPackages))
+        // A name bound to a value or a declaration cannot qualify a call into the package.
+        var seen = new HashSet<string>(bindings.Names.Keys, StringComparer.Ordinal);
+        seen.UnionWith(bindings.BufferSymbols.Select(symbol => symbol.Name));
+        foreach (var name in ScriptPackages.Known.Concat(PackageNames(token)))
         {
             token.ThrowIfCancellationRequested();
             if (name is "vs" or "vapoursynth" || !seen.Add(name))
@@ -378,41 +348,56 @@ public sealed class VapourSynthLanguage : ILanguage, IPreparedLanguage, IRefresh
                 continue;
             }
 
-            var loaded = VapourSynthBinder.LoadPackage(name, documentPath, _read, Lexer, token, Includes);
-            if (loaded == null || imported.Contains(loaded.Value.Id) || loaded.Value.Members.Count == 0)
+            var package = Installed(name, documentPath, _read, token);
+            if (package != null && imported.Add(package.Path) && package.Group.Functions.Count > 0)
             {
-                continue;
-            }
-
-            imported.Add(loaded.Value.Id);
-            var functions = ScriptCalls(name, loaded.Value.Id, loaded.Value.Modules, token, name);
-            if (functions.Count > 0)
-            {
-                groups.Add(new(name, functions, ModuleTip(VapourSynthTypes.Script(loaded.Value.Id)),
-                    BrowseGroupKind.Module));
+                groups.Add(package.Group);
             }
         }
     }
 
-    private static IEnumerable<string> Packages(IReadOnlyList<string>? extraPackages)
+    // Reuses rendered rows while each cold package resolves its own independent graph.
+    private InstalledPackageCache.Package? Installed(string name, string? documentPath, IIncludeSource read,
+        CancellationToken token)
     {
-        foreach (var name in ScriptPackages.Known)
+        var version = _packages.Version;
+        if (_packages.TryGet(documentPath, name, out var package))
         {
-            yield return name;
+            return package;
         }
 
-        if (extraPackages == null)
+        if (VapourSynthModuleGraph.LoadPackage(name, documentPath, read, Lexer, token, Includes, out var complete) is { } loaded)
         {
-            yield break;
+            var functions = ScriptCalls(name, loaded.Id, loaded.Modules, token, name).ToImmutableArray();
+            package = new(loaded.Id, new(name, functions, ModuleTip(VapourSynthTypes.Script(loaded.Id)), BrowseGroupKind.Module));
         }
 
-        foreach (var name in extraPackages)
+        token.ThrowIfCancellationRequested();
+        if (complete)
         {
-            if (name.HasText())
-            {
-                yield return name;
-            }
+            _packages.Add(documentPath, name, package, version);
         }
+
+        return package;
+    }
+
+    // Lists the installed packages once until the next refresh.
+    private IReadOnlyList<string> PackageNames(CancellationToken token)
+    {
+        if (_directory == null)
+        {
+            return [];
+        }
+
+        var version = _packages.Version;
+        if (_packages.Names is { } known)
+        {
+            return known;
+        }
+
+        IReadOnlyList<string> names = [.._directory.Packages(token).Where(static name => name.HasText())];
+        _packages.SetNames(names, version);
+        return names;
     }
 
     private static IReadOnlyList<BrowseFunction> ScriptCalls(string qualifier, string script,
@@ -438,22 +423,20 @@ public sealed class VapourSynthLanguage : ILanguage, IPreparedLanguage, IRefresh
 
         foreach (var symbol in members)
         {
-            if (symbol.Kind == SymbolKind.Function)
+            var nested = symbol.ReturnType != null ? VapourSynthTypes.ScriptOf(new(symbol.ReturnType)) : null;
+            if (symbol.Kind == SymbolKind.Function ||
+                symbol.Kind is SymbolKind.Namespace or SymbolKind.Enum && nested == null)
             {
                 var shown = VapourSynthTypes.ForDisplay(symbol);
                 var name = shown.DisplayName;
-                items.Add(new(name, BrowseHint(shown), qualifier + "." + name + "()", import,
-                    Kind: shown.Kind));
-            }
-            else if (symbol.Kind is SymbolKind.Namespace or SymbolKind.Enum &&
-                VapourSynthTypes.ScriptOf(new(symbol.ReturnType ?? "")) == null)
-            {
-                var shown = VapourSynthTypes.ForDisplay(symbol);
-                var name = shown.DisplayName;
-                items.Add(new(name, BrowseHint(shown), qualifier + "." + name, import, Kind: shown.Kind));
+                var call = shown.Kind == SymbolKind.Function;
+                var insertion = qualifier + "." + name + (call ? "()" : "");
+                items.Add(new(name, call ? shown.Signature : shown.Tip ?? "", insertion, Kind: shown.Kind)
+                {
+                    Origin = BrowseOrigin.Script(script, import)
+                });
             }
 
-            var nested = symbol.ReturnType != null ? VapourSynthTypes.ScriptOf(new(symbol.ReturnType)) : null;
             if (nested != null)
             {
                 CollectScript(qualifier + "." + symbol.Name, nested, modules, items, walking, token, import);
@@ -461,23 +444,24 @@ public sealed class VapourSynthLanguage : ILanguage, IPreparedLanguage, IRefresh
         }
     }
 
-    private static IReadOnlyList<BrowseFunction> Calls(IReadOnlyList<Symbol> symbols, string? ns = null,
-        string? import = null, bool thisFile = false)
+    // Builds native plugin rows or rows with a declaration in the current document.
+    private static IReadOnlyList<BrowseFunction> Calls(IReadOnlyList<Symbol> symbols, string? ns)
     {
         var items = new List<BrowseFunction>();
         foreach (var symbol in symbols)
         {
-            if (symbol.Kind != SymbolKind.Function || thisFile && symbol.Offset == null)
+            if (symbol.Kind != SymbolKind.Function || ns == null && symbol.Offset == null)
             {
                 continue;
             }
 
             var shown = VapourSynthTypes.ForDisplay(symbol);
             var name = shown.DisplayName;
-            var insert = import != null ? import + "." + name + "()"
-                : ns == null ? name + "()"
-                : "core." + ns + "." + name + "()";
-            items.Add(new(name, BrowseHint(shown), insert, import, shown.Offset));
+            var insert = ns == null ? name + "()" : "core." + ns + "." + name + "()";
+            items.Add(new(name, shown.Signature, insert, shown.Offset)
+            {
+                Origin = ns == null ? BrowseOrigin.Document : BrowseOrigin.Native
+            });
         }
 
         items.Sort(CompareFunctions);
@@ -487,22 +471,12 @@ public sealed class VapourSynthLanguage : ILanguage, IPreparedLanguage, IRefresh
     private static string? ModuleTip(TypeRef type)
     {
         var script = VapourSynthTypes.ScriptOf(type);
-        if (script == null || script.Contains("::", StringComparison.Ordinal))
+        if (script == null || VapourSynthModuleGraph.IsPlaceholder(script))
         {
             return null;
         }
 
         return VapourSynthTypes.Display(type);
-    }
-
-    private static string BrowseHint(Symbol shown)
-    {
-        if (shown.Kind == SymbolKind.Function)
-        {
-            return shown.Signature;
-        }
-
-        return shown.Tip ?? "";
     }
 
     private static int CompareGroups(BrowseGroup left, BrowseGroup right)

@@ -9,8 +9,7 @@ internal static class NamedArgumentHover
     /// Returns true when the identifier is a keyword argument. <paramref name="parameter"/> is the
     /// matching catalog string; a match-less <c>name=</c> still consumes the token.
     /// </summary>
-    public static bool TryGet(string code, CaretPath path, string name, ILanguage language,
-        StringComparison comparison, out string? parameter, HoverContext? context)
+    public static bool TryGet(string code, CaretPath path, string name, out string? parameter, CallWalk context)
     {
         parameter = null;
         var i = path.End;
@@ -24,45 +23,27 @@ internal static class NamedArgumentHover
             return false;
         }
 
-        if (context?.Scan == null)
+        if (context.Scan == null)
         {
-            return context?.Unclosed == '(';
+            return context.Unclosed == '(';
         }
 
-        foreach (var overload in context.Scan.Overloads)
+        foreach (var arguments in context.Scan.Arguments)
         {
-            if (overload.Parameters == null)
+            var slot = arguments.NamedSlot(name);
+            if (arguments.Signature is { } signature && (uint)slot < (uint)signature.Slots.Length)
             {
-                continue;
-            }
-
-            var slot = ParameterNames.MapNamed(overload.Parameters, name, language.ParameterName, comparison,
-                CallScanner.NativeAlias(overload));
-            if ((uint)slot < (uint)overload.Parameters.Length)
-            {
-                parameter = overload.Parameters[slot];
+                parameter = signature.Slots[slot].Text;
                 return true;
             }
         }
 
         return true;
     }
-}
 
-/// <summary>
-/// Call information already computed for the current analysis request.
-/// </summary>
-internal sealed class HoverContext(CallScan? scan, char? unclosed)
-{
-    public CallScan? Scan { get; } = scan;
-    public char? Unclosed { get; } = unclosed;
-}
-
-/// <summary>
-/// Hover that can reuse the request's already-computed call scan.
-/// </summary>
-internal interface IContextHover
-{
-    HoverInfo? Hover(string code, CaretPath path, DocumentBindings bindings, IReadOnlyList<Symbol> catalog,
-        HoverContext? context);
+    /// <summary>
+    /// Shows a type over the name at the caret unless it only repeats that name.
+    /// </summary>
+    public static HoverInfo? TypeHover(string name, CaretPath path, string? type, StringComparison comparison) =>
+        !type.HasValue() || type.Equals(name, comparison) ? null : new(type, path.Start, path.End - path.Start);
 }

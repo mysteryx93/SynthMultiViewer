@@ -3,7 +3,7 @@ namespace HanumanInstitute.ScriptAssist.VapourSynth;
 /// <summary>
 /// Static members of the vapoursynth module, Core, VideoNode, AudioNode, and VideoFormat.
 /// </summary>
-public static class VapourSynthHostTypes
+internal static class VapourSynthHostTypes
 {
     private static readonly string[] Families = ["UNDEFINED", "RGB", "YUV", "GRAY"];
 

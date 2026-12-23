@@ -6,7 +6,7 @@ namespace HanumanInstitute.SynthMultiViewer.Services;
 /// <summary>
 /// AviSynth plugin folders and the script files in them.
 /// </summary>
-internal sealed class AviSynthPluginDirectory(IFileSystemService files) : IScriptDirectory
+internal class AviSynthPluginDirectory(IFileSystemService files) : IScriptDirectory
 {
     /// <inheritdoc />
     public IReadOnlyList<string> Roots() => AvsScript.GetPluginDirectories();

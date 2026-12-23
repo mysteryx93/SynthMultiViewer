@@ -3,7 +3,7 @@ namespace HanumanInstitute.ScriptAssist;
 /// <summary>
 /// A function body and the names visible only inside it.
 /// </summary>
-public sealed class BindingScope
+internal class BindingScope
 {
     /// <summary>
     /// Gets the inclusive start offset of the <c>function</c> header.
@@ -26,14 +26,9 @@ public sealed class BindingScope
     public int HeaderEnd { get; init; }
 
     /// <summary>
-    /// Gets the index of the header's closing <c>)</c>, or -1.
+    /// Gets the Python return annotation to resolve in the enclosing scope.
     /// </summary>
-    internal int ParenClose { get; init; } = -1;
-
-    /// <summary>
-    /// Gets whether the header is <c>async def</c>.
-    /// </summary>
-    internal bool Async { get; init; }
+    internal string? ReturnAnnotation { get; init; }
 
     /// <summary>
     /// Gets locals and parameters assigned in this function.
@@ -50,6 +45,11 @@ public sealed class BindingScope
     /// Gets function symbols imported or declared only inside this scope.
     /// </summary>
     public IReadOnlyList<Symbol> Symbols { get; internal set; } = [];
+
+    /// <summary>
+    /// Gets the caret-relative writes; null when the language keeps only the last assignment.
+    /// </summary>
+    internal NameHistory? History { get; init; }
 
     /// <summary>
     /// Gets the enclosing function, or null at module level.

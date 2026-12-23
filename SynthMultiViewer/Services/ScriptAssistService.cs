@@ -6,7 +6,7 @@ namespace HanumanInstitute.SynthMultiViewer.Services;
 /// <summary>
 /// Script assistance wired to this app’s native catalogs and include sources.
 /// </summary>
-public sealed class ScriptAssistService : ScriptLanguageFactory
+public class ScriptAssistService : ScriptLanguageFactory
 {
     /// <summary>
     /// Creates the factory around native catalogs and the editor-enhancement setting.
@@ -17,7 +17,8 @@ public sealed class ScriptAssistService : ScriptLanguageFactory
             new AviSynthNativeCatalog(),
             new AviSynthPluginDirectory(files),
             new VapourSynthIncludeSource(files),
-            new AviSynthIncludeSource(files))
+            new AviSynthIncludeSource(files),
+            new VapourSynthPackageDirectory(files))
     {
         IsEnabled = settings.Value.EnhanceEditorWithAutoComplete;
     }

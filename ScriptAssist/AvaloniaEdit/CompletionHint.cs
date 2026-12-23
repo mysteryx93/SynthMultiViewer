@@ -14,7 +14,7 @@ namespace HanumanInstitute.ScriptAssist.AvaloniaEdit;
 /// Pins the nested completion hint to the list overlay, not a virtualized row.
 /// Overlay completion otherwise places against the main window (far-right edge).
 /// </summary>
-internal sealed class CompletionHint
+internal class CompletionHint
 {
     private readonly CompletionWindow _window;
     private readonly ListBox? _list;

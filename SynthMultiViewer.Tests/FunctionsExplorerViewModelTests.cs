@@ -1,3 +1,4 @@
+using System.Reactive.Threading.Tasks;
 using System.Windows.Input;
 using HanumanInstitute.ScriptAssist;
 using HanumanInstitute.ScriptAssist.Tests;
@@ -35,18 +36,125 @@ public class FunctionsExplorerViewModelTests : TestsBase
     }
 
     [Fact]
-    public async Task Insert_AtCaret_PlacesCaretInsideParens()
+    public async Task Insert_PlannedEdits_WritesThemAndPlacesCaret()
     {
-        var editor = new EditorViewModel { Script = "clip = " };
-        editor.CaretOffset = editor.Script.Length;
-        var languages = Languages(new BrowseGroup("std", [new BrowseFunction("Crop", "Crop()", "core.std.Crop()")]));
-        var model = new FunctionsExplorerViewModel { Languages = languages.Object, Editor = editor };
-        await model.ReloadAsync();
+        var (model, editor) = await Explorer("clip = ", new InsertionPlan([new(0, "import x\n"), new(7, "x.Foo()")], 22));
 
         await model.Insert.Execute();
 
-        Assert.Equal("clip = core.std.Crop()", editor.Script);
-        Assert.Equal(editor.Script.Length - 1, editor.CaretOffset);
+        Assert.Equal("import x\nclip = x.Foo()", editor.Script);
+        Assert.Equal(22, editor.CaretOffset);
+        Assert.True(model.CanInsert);
+    }
+
+    [Fact]
+    public async Task Insert_EditsAtSameOffset_KeepsPlannedOrder()
+    {
+        var (model, editor) = await Explorer("", new InsertionPlan([new(0, "import x\n"), new(0, "x.Foo()")], 15));
+
+        await model.Insert.Execute();
+
+        Assert.Equal("import x\nx.Foo()", editor.Script);
+    }
+
+    [Fact]
+    public async Task Insert_PlannedEdits_UndoTogether()
+    {
+        const string script = "clip = ";
+        var (model, editor) = await Explorer(script, new InsertionPlan([new(0, "import x\n"), new(7, "x.Foo()")], 22));
+        await model.Insert.Execute();
+
+        editor.Document.UndoStack.Undo();
+
+        Assert.Equal(script, editor.Script);
+    }
+
+    [Fact]
+    public async Task Insert_BlockedPlan_KeepsScriptAndSetsError()
+    {
+        const string script = "clip = ";
+        var (model, editor) = await Explorer(script, plan: null as InsertionPlan);
+
+        await model.Insert.Execute();
+
+        Assert.Equal(script, editor.Script);
+        Assert.NotNull(model.Error);
+    }
+
+    [Fact]
+    public async Task Insert_ScriptEditedWhilePlanning_DiscardsPlan()
+    {
+        var pending = new TaskCompletionSource<InsertionPlan?>();
+        var (model, editor) = await Explorer("clip = ", pending.Task);
+        var insert = model.Insert.Execute().ToTask(TestContext.Current.CancellationToken);
+        editor.Script = "changed";
+
+        pending.SetResult(new([new(7, "x.Foo()")], 14));
+        await insert;
+
+        Assert.Equal("changed", editor.Script);
+    }
+
+    [Theory]
+    [InlineData("language")]
+    [InlineData("language and back")]
+    [InlineData("path")]
+    [InlineData("caret")]
+    [InlineData("editor and back")]
+    [InlineData("closed")]
+    public async Task Insert_ContextChangedWhilePlanning_DiscardsPlan(string change)
+    {
+        const string script = "clip = ";
+        var pending = new TaskCompletionSource<InsertionPlan?>();
+        var (model, editor) = await Explorer(script, pending.Task);
+        var insert = model.Insert.Execute().ToTask(TestContext.Current.CancellationToken);
+        Change();
+
+        pending.SetResult(new([new(7, "x.Foo()")], 14));
+        await insert;
+
+        Assert.Equal(script, editor.Script);
+
+        void Change()
+        {
+            switch (change)
+            {
+                case "language":
+                    editor.Kind = ScriptKind.AviSynth;
+                    break;
+                case "language and back":
+                    editor.Kind = ScriptKind.AviSynth;
+                    editor.Kind = ScriptKind.VapourSynth;
+                    break;
+                case "path":
+                    editor.FileName = "/other/script.vpy";
+                    break;
+                case "caret":
+                    editor.CaretOffset = 0;
+                    break;
+                case "editor and back":
+                    model.Editor = null;
+                    model.Editor = editor;
+                    break;
+                default:
+                    model.OnClosed();
+                    break;
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Insert_CatalogReplacedAfterPlanning_DiscardsPlan()
+    {
+        const string script = "clip = ";
+        var (model, editor) = await Explorer(script, new InsertionPlan([new(7, "x.Foo()")], 14)
+        {
+            Invalidated = new CancellationToken(canceled: true)
+        });
+
+        await model.Insert.Execute();
+
+        Assert.Equal(script, editor.Script);
     }
 
     [Fact]
@@ -154,55 +262,6 @@ public class FunctionsExplorerViewModelTests : TestsBase
     }
 
     [Fact]
-    public async Task Insert_UnimportedPackage_AddsImportAndQualifiedCall()
-    {
-        const string script = "import vapoursynth as vs\nclip = ";
-        var editor = new EditorViewModel { Script = script };
-        editor.CaretOffset = editor.Script.Length;
-        var languages = Languages(new BrowseGroup("havsfunc",
-            [new BrowseFunction("QTGMC", "QTGMC()", "havsfunc.QTGMC()", "havsfunc")]));
-        var model = new FunctionsExplorerViewModel { Languages = languages.Object, Editor = editor };
-        await model.ReloadAsync();
-
-        await model.Insert.Execute();
-
-        Assert.Equal("import vapoursynth as vs\nimport havsfunc\nclip = havsfunc.QTGMC()", editor.Script);
-        Assert.Equal(editor.Script.Length - 1, editor.CaretOffset);
-    }
-
-    [Fact]
-    public async Task Insert_ExistingImport_DoesNotDuplicate()
-    {
-        const string script = "import havsfunc\nclip = ";
-        var editor = new EditorViewModel { Script = script };
-        editor.CaretOffset = editor.Script.Length;
-        var languages = Languages(new BrowseGroup("havsfunc",
-            [new BrowseFunction("QTGMC", "QTGMC()", "havsfunc.QTGMC()", "havsfunc")]));
-        var model = new FunctionsExplorerViewModel { Languages = languages.Object, Editor = editor };
-        await model.ReloadAsync();
-
-        await model.Insert.Execute();
-
-        Assert.Equal("import havsfunc\nclip = havsfunc.QTGMC()", editor.Script);
-    }
-
-    [Fact]
-    public async Task Insert_FromImport_AddsModuleImport()
-    {
-        const string script = "from havsfunc import QTGMC\nclip = ";
-        var editor = new EditorViewModel { Script = script };
-        editor.CaretOffset = editor.Script.Length;
-        var languages = Languages(new BrowseGroup("havsfunc",
-            [new BrowseFunction("QTGMC", "QTGMC()", "havsfunc.QTGMC()", "havsfunc")]));
-        var model = new FunctionsExplorerViewModel { Languages = languages.Object, Editor = editor };
-        await model.ReloadAsync();
-
-        await model.Insert.Execute();
-
-        Assert.Equal("from havsfunc import QTGMC\nimport havsfunc\nclip = havsfunc.QTGMC()", editor.Script);
-    }
-
-    [Fact]
     public void ClearFilter_HasText_Clears()
     {
         var model = new FunctionsExplorerViewModel { Filter = "Crop" };
@@ -236,18 +295,18 @@ public class FunctionsExplorerViewModelTests : TestsBase
     }
 
     [Fact]
-    public async Task Editor_Changed_BrowsesNewEditor()
+    public void Editor_Changed_BrowsesNewEditor()
     {
         var languages = InitMock<IScriptLanguageFactory>(mock =>
         {
-            mock.Setup(f => f.BrowseAsync(It.IsAny<string>(), "first", It.IsAny<CancellationToken>(),
-                    It.IsAny<string?>(), It.IsAny<IReadOnlyList<string>?>()))
+            mock.Setup(f => f.BrowseAsync(It.IsAny<ScriptLanguage>(), "first", It.IsAny<CancellationToken>(),
+                    It.IsAny<string?>()))
                 .ReturnsAsync(
                 [
                     new BrowseGroup("std", [new BrowseFunction("Crop", "Crop()", "core.std.Crop()")])
                 ]);
-            mock.Setup(f => f.BrowseAsync(It.IsAny<string>(), "second", It.IsAny<CancellationToken>(),
-                    It.IsAny<string?>(), It.IsAny<IReadOnlyList<string>?>()))
+            mock.Setup(f => f.BrowseAsync(It.IsAny<ScriptLanguage>(), "second", It.IsAny<CancellationToken>(),
+                    It.IsAny<string?>()))
                 .ReturnsAsync(
                 [
                     new BrowseGroup("resize", [new BrowseFunction("Bilinear", "Bilinear()", "core.resize.Bilinear()")])
@@ -257,7 +316,6 @@ public class FunctionsExplorerViewModelTests : TestsBase
         model.Editor = new EditorViewModel { Script = "first" };
 
         model.Editor = new EditorViewModel { Script = "second" };
-        await model.ReloadAsync();
 
         Assert.Equal("resize", Assert.Single(model.Groups).Name);
         Assert.Equal("Bilinear", Assert.Single(model.Functions).Name);
@@ -270,11 +328,11 @@ public class FunctionsExplorerViewModelTests : TestsBase
         var second = new TaskCompletionSource<IReadOnlyList<BrowseGroup>>();
         var languages = InitMock<IScriptLanguageFactory>(mock =>
         {
-            mock.Setup(f => f.BrowseAsync(It.IsAny<string>(), "first", It.IsAny<CancellationToken>(),
-                    It.IsAny<string?>(), It.IsAny<IReadOnlyList<string>?>()))
+            mock.Setup(f => f.BrowseAsync(It.IsAny<ScriptLanguage>(), "first", It.IsAny<CancellationToken>(),
+                    It.IsAny<string?>()))
                 .Returns(firstDone.Task);
-            mock.Setup(f => f.BrowseAsync(It.IsAny<string>(), "second", It.IsAny<CancellationToken>(),
-                    It.IsAny<string?>(), It.IsAny<IReadOnlyList<string>?>()))
+            mock.Setup(f => f.BrowseAsync(It.IsAny<ScriptLanguage>(), "second", It.IsAny<CancellationToken>(),
+                    It.IsAny<string?>()))
                 .Returns(second.Task);
         });
         var model = new FunctionsExplorerViewModel { Languages = languages.Object };
@@ -299,8 +357,8 @@ public class FunctionsExplorerViewModelTests : TestsBase
     {
         var pending = new TaskCompletionSource<IReadOnlyList<BrowseGroup>>();
         var languages = InitMock<IScriptLanguageFactory>(mock =>
-            mock.Setup(f => f.BrowseAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>(),
-                    It.IsAny<string?>(), It.IsAny<IReadOnlyList<string>?>()))
+            mock.Setup(f => f.BrowseAsync(It.IsAny<ScriptLanguage>(), It.IsAny<string>(), It.IsAny<CancellationToken>(),
+                    It.IsAny<string?>()))
                 .Returns(pending.Task));
         var model = new FunctionsExplorerViewModel
         {
@@ -315,23 +373,6 @@ public class FunctionsExplorerViewModelTests : TestsBase
 
         Assert.Empty(model.Groups);
         Assert.False(model.CanInsert);
-    }
-
-    [Fact]
-    public async Task Insert_UnimportedPackage_OneUndo()
-    {
-        const string script = "import vapoursynth as vs\nclip = ";
-        var editor = new EditorViewModel { Script = script };
-        editor.CaretOffset = editor.Script.Length;
-        var languages = Languages(new BrowseGroup("havsfunc",
-            [new BrowseFunction("QTGMC", "QTGMC()", "havsfunc.QTGMC()", "havsfunc")]));
-        var model = new FunctionsExplorerViewModel { Languages = languages.Object, Editor = editor };
-        await model.ReloadAsync();
-        await model.Insert.Execute();
-
-        editor.Document.UndoStack.Undo();
-
-        Assert.Equal(script, editor.Script);
     }
 
     [Fact]
@@ -367,25 +408,6 @@ public class FunctionsExplorerViewModelTests : TestsBase
 
         Assert.Equal(0, editor.CaretOffset);
         Assert.True(editor.RevealRequest > first);
-    }
-
-    [Fact]
-    public async Task Insert_ThisFile_WritesCall()
-    {
-        var editor = new EditorViewModel { Script = "def Foo():\n    pass\n" };
-        editor.CaretOffset = editor.Script.Length;
-        var languages = Languages(new BrowseGroup("This file",
-            [new BrowseFunction("Foo", "Foo()", "Foo()", Offset: 0)]));
-        var model = new FunctionsExplorerViewModel { Languages = languages.Object, Editor = editor };
-        await model.ReloadAsync();
-
-        await model.Insert.Execute();
-
-        Assert.Equal("def Foo():\n    pass\nFoo()", editor.Script);
-        Assert.Equal(editor.Script.Length - 1, editor.CaretOffset);
-        Assert.True(model.CanInsert);
-        Assert.True(model.CanGoTo);
-        Assert.Equal(0, model.SelectedFunction?.Offset);
     }
 
     [Fact]
@@ -426,8 +448,8 @@ public class FunctionsExplorerViewModelTests : TestsBase
         var editor = new EditorViewModel { Script = "def Foo():\n    pass\n" };
         var pending = new TaskCompletionSource<IReadOnlyList<BrowseGroup>>();
         var languages = InitMock<IScriptLanguageFactory>(mock =>
-            mock.Setup(f => f.BrowseAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>(),
-                    It.IsAny<string?>(), It.IsAny<IReadOnlyList<string>?>()))
+            mock.Setup(f => f.BrowseAsync(It.IsAny<ScriptLanguage>(), It.IsAny<string>(), It.IsAny<CancellationToken>(),
+                    It.IsAny<string?>()))
                 .Returns(pending.Task));
         var model = new FunctionsExplorerViewModel { Languages = languages.Object, Editor = editor };
         var reload = model.ReloadAsync();
@@ -455,8 +477,8 @@ public class FunctionsExplorerViewModelTests : TestsBase
             Editor = new EditorViewModel()
         };
         await model.ReloadAsync();
-        languages.Setup(f => f.BrowseAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>(),
-                It.IsAny<string?>(), It.IsAny<IReadOnlyList<string>?>()))
+        languages.Setup(f => f.BrowseAsync(It.IsAny<ScriptLanguage>(), It.IsAny<string>(), It.IsAny<CancellationToken>(),
+                It.IsAny<string?>()))
             .Returns(pending.Task);
 
         var reload = model.ReloadAsync();
@@ -474,14 +496,14 @@ public class FunctionsExplorerViewModelTests : TestsBase
         var editor = new EditorViewModel { Script = "clip = ", Kind = ScriptKind.VapourSynth };
         var languages = InitMock<IScriptLanguageFactory>(mock =>
         {
-            mock.Setup(f => f.BrowseAsync(ScriptLanguageFactory.VapourSynth, It.IsAny<string>(),
-                    It.IsAny<CancellationToken>(), It.IsAny<string?>(), It.IsAny<IReadOnlyList<string>?>()))
+            mock.Setup(f => f.BrowseAsync(ScriptLanguage.VapourSynth, It.IsAny<string>(),
+                    It.IsAny<CancellationToken>(), It.IsAny<string?>()))
                 .ReturnsAsync(
                 [
                     new BrowseGroup("std", [new BrowseFunction("Crop", "Crop()", "core.std.Crop()")])
                 ]);
-            mock.Setup(f => f.BrowseAsync(ScriptLanguageFactory.AviSynth, It.IsAny<string>(),
-                    It.IsAny<CancellationToken>(), It.IsAny<string?>(), It.IsAny<IReadOnlyList<string>?>()))
+            mock.Setup(f => f.BrowseAsync(ScriptLanguage.AviSynth, It.IsAny<string>(),
+                    It.IsAny<CancellationToken>(), It.IsAny<string?>()))
                 .ReturnsAsync(
                 [
                     new BrowseGroup("Internal", [new BrowseFunction("Crop", "Crop()", "Crop()")])
@@ -491,7 +513,6 @@ public class FunctionsExplorerViewModelTests : TestsBase
         await model.ReloadAsync();
 
         editor.Kind = ScriptKind.AviSynth;
-        await model.ReloadAsync();
 
         Assert.Equal("Internal", Assert.Single(model.Groups).Name);
     }
@@ -505,10 +526,9 @@ public class FunctionsExplorerViewModelTests : TestsBase
         await model.ReloadAsync();
 
         editor.FileName = "/tmp/script.vpy";
-        await model.ReloadAsync();
 
-        languages.Verify(f => f.BrowseAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>(),
-            "/tmp/script.vpy", It.IsAny<IReadOnlyList<string>?>()), Times.AtLeastOnce);
+        languages.Verify(f => f.BrowseAsync(It.IsAny<ScriptLanguage>(), It.IsAny<string>(), It.IsAny<CancellationToken>(),
+            "/tmp/script.vpy"), Times.Once);
     }
 
     [Fact]
@@ -541,8 +561,8 @@ public class FunctionsExplorerViewModelTests : TestsBase
             Editor = new EditorViewModel()
         };
         await model.ReloadAsync();
-        languages.Setup(f => f.BrowseAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>(),
-                It.IsAny<string?>(), It.IsAny<IReadOnlyList<string>?>()))
+        languages.Setup(f => f.BrowseAsync(It.IsAny<ScriptLanguage>(), It.IsAny<string>(), It.IsAny<CancellationToken>(),
+                It.IsAny<string?>()))
             .ThrowsAsync(new System.IO.IOException("disk"));
 
         await model.ReloadAsync();
@@ -554,7 +574,24 @@ public class FunctionsExplorerViewModelTests : TestsBase
 
     private Mock<IScriptLanguageFactory> Languages(params BrowseGroup[] groups) =>
         InitMock<IScriptLanguageFactory>(mock =>
-            mock.Setup(f => f.BrowseAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>(),
-                    It.IsAny<string?>(), It.IsAny<IReadOnlyList<string>?>()))
+            mock.Setup(f => f.BrowseAsync(It.IsAny<ScriptLanguage>(), It.IsAny<string>(), It.IsAny<CancellationToken>(),
+                    It.IsAny<string?>()))
                 .ReturnsAsync(groups));
+
+    private Task<(FunctionsExplorerViewModel Model, EditorViewModel Editor)> Explorer(string script, InsertionPlan? plan) =>
+        Explorer(script, Task.FromResult(plan));
+
+    // Loads one function whose insertion at the end of the script is planned by the given task.
+    private async Task<(FunctionsExplorerViewModel Model, EditorViewModel Editor)> Explorer(string script,
+        Task<InsertionPlan?> plan)
+    {
+        var editor = new EditorViewModel { Script = script, CaretOffset = script.Length };
+        var function = new BrowseFunction("Foo", "Foo()", "x.Foo()");
+        var languages = Languages(new BrowseGroup("x", [function]));
+        languages.Setup(f => f.PlanInsertAsync(ScriptLanguage.VapourSynth, function, script, script.Length,
+            It.IsAny<CancellationToken>(), It.IsAny<string?>())).Returns(plan);
+        var model = new FunctionsExplorerViewModel { Languages = languages.Object, Editor = editor };
+        await model.ReloadAsync();
+        return (model, editor);
+    }
 }

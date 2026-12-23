@@ -3,7 +3,7 @@ namespace HanumanInstitute.ScriptAssist.VapourSynth;
 /// <summary>
 /// Maps a native VapourSynth dump into catalog symbols.
 /// </summary>
-public sealed class VapourSynthSymbolSource(IVapourSynthNativeCatalog native) : ISymbolSource
+internal class VapourSynthSymbolSource(IVapourSynthNativeCatalog native) : ISymbolSource
 {
     private readonly IVapourSynthNativeCatalog _native = native.CheckNotNull();
 

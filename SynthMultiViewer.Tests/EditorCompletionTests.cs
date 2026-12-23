@@ -27,21 +27,15 @@ public class EditorCompletionTests : TestsBase
         new("core.std.SelectEvery", ["clip:vnode", "cycle:int", "offsets:int[]"], ReturnType: "clip:vnode")
     ];
 
-    private CatalogCache EmptyCatalog()
-    {
-        var source = InitMock<ISymbolSource>(s => s.Setup(x => x.Enumerate()).Returns([]));
-        return new CatalogCache(source.Object);
-    }
-
     private LanguageService Service() =>
-        new(new VapourSynthLanguage(), EmptyCatalog());
+        new(new VapourSynthLanguage(), new CatalogCache(new FakeSymbolSource()));
 
     private void UseService(BindableTextEditor editor, ILanguageService service)
     {
         var factory = InitMock<IScriptLanguageFactory>(f =>
         {
             f.Setup(x => x.IsEnabled).Returns(true);
-            f.Setup(x => x.Create(It.IsAny<string>())).Returns(service);
+            f.Setup(x => x.Create(It.IsAny<ScriptLanguage>())).Returns(service);
         });
         editor.LanguageFactory = factory.Object;
     }
@@ -207,7 +201,7 @@ public class EditorCompletionTests : TestsBase
 
         editor.Document.Insert(editor.CaretOffset, " ");
         editor.CaretOffset = editor.Text.Length;
-        await Task.Delay(160, TestContext.Current.CancellationToken);
+        await _ui.WaitForAsync(() => editor.DisplayedReply?.Insight != null);
 
         Assert.Equal(1, editor.DisplayedReply!.Insight!.ActiveParameter);
         editor.DismissCompletion();
@@ -238,7 +232,7 @@ public class EditorCompletionTests : TestsBase
         await editor.RequestCompletionAsync(showCompletion: false, delay: TimeSpan.Zero);
 
         editor.CaretOffset = editor.Text.IndexOf('(') + 1;
-        await Task.Delay(120, TestContext.Current.CancellationToken);
+        await _ui.WaitForAsync(() => editor.DisplayedReply?.Insight?.ActiveParameter == 0);
 
         Assert.Null(editor.Completion);
         Assert.Equal(0, editor.DisplayedReply!.Insight!.ActiveParameter);
@@ -257,7 +251,7 @@ public class EditorCompletionTests : TestsBase
 
         editor.Document.Remove(comma, 1);
         editor.CaretOffset = comma;
-        await Task.Delay(120, TestContext.Current.CancellationToken);
+        await _ui.WaitForAsync(() => editor.DisplayedReply?.Insight?.ActiveParameter == 0);
 
         Assert.Null(editor.Completion);
         Assert.Equal(0, editor.DisplayedReply!.Insight!.ActiveParameter);
@@ -272,10 +266,9 @@ public class EditorCompletionTests : TestsBase
         using var shown = _ui.Show(window);
         editor.TextArea.Focus();
         editor.CaretOffset = editor.Text.Length;
-        await editor.RequestCompletionAsync(showCompletion: false, delay: TimeSpan.Zero);
 
         _ui.Press(window, Key.Space, RawInputModifiers.Control | RawInputModifiers.Shift);
-        await Task.Delay(50, TestContext.Current.CancellationToken);
+        await _ui.WaitForAsync(() => editor.Insight != null);
 
         Assert.Null(editor.Completion);
         Assert.NotNull(editor.DisplayedReply?.Insight);
@@ -362,7 +355,7 @@ public class EditorCompletionTests : TestsBase
 
         _ui.Press(window, Key.Tab);
         window.KeyTextInput("(");
-        await Task.Delay(250, TestContext.Current.CancellationToken);
+        await _ui.WaitForAsync(() => editor.Insight != null);
         var text = editor.Text;
         var insight = editor.DisplayedReply?.Insight;
         var completion = editor.Completion;
@@ -448,31 +441,22 @@ public class EditorCompletionTests : TestsBase
     private BindableTextEditor OpenEditor(string text)
     {
         var editor = new BindableTextEditor { Text = text };
-        var source = InitMock<ISymbolSource>(s => s.Setup(x => x.Enumerate()).Returns(Vs));
-        UseService(editor, new LanguageService(new VapourSynthLanguage(), new CatalogCache(source.Object)));
+        UseService(editor, new LanguageService(new VapourSynthLanguage(), new CatalogCache(new FakeSymbolSource(Vs))));
         return editor;
     }
 
-    private sealed class DelayedService : ILanguageService
+    private class DelayedService : ILanguageService
     {
         public TaskCompletionSource<bool> Started { get; } = new();
         public TaskCompletionSource<Reply> Reply { get; } = new();
         public CancellationToken Token { get; private set; }
 
         public Task<Reply> GetAsync(string text, int caret, CancellationToken cancellationToken,
-            string? documentPath = null)
+            string? documentPath = null, bool completions = true)
         {
             Token = cancellationToken;
             Started.TrySetResult(true);
             return Reply.Task;
-        }
-
-        public Task<IReadOnlyList<BrowseGroup>> BrowseAsync(string text, CancellationToken cancellationToken,
-            string? documentPath = null, IReadOnlyList<string>? extraPackages = null) =>
-            Task.FromResult<IReadOnlyList<BrowseGroup>>([]);
-
-        public void Invalidate()
-        {
         }
     }
 }

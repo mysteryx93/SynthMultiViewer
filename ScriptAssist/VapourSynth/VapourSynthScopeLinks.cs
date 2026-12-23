@@ -1,3 +1,7 @@
+using static HanumanInstitute.ScriptAssist.VapourSynth.VapourSynthBindingTargets;
+
+using static HanumanInstitute.ScriptAssist.VapourSynth.VapourSynthClassRanges;
+
 namespace HanumanInstitute.ScriptAssist.VapourSynth;
 
 /// <summary>
@@ -5,44 +9,96 @@ namespace HanumanInstitute.ScriptAssist.VapourSynth;
 /// </summary>
 internal static class VapourSynthScopeLinks
 {
-    public static void LinkEnclosing(List<BindingScope> scopes)
-    {
-        var stack = new List<BindingScope>();
-        foreach (var scope in scopes)
-        {
-            while (stack.Count > 0 && stack[^1].End < scope.Start)
-            {
-                stack.RemoveAt(stack.Count - 1);
-            }
+    private static readonly string[] CompoundKeywords =
+        ["if", "elif", "else", "for", "while", "try", "except", "finally", "with", "class", "async"];
 
-            scope.Enclosing = stack.Count == 0 ? null : stack[^1];
-            stack.Add(scope);
-        }
-    }
-
-    public static BindingScope?[] MapInnermost(IReadOnlyList<StatementScanner.Span> statements,
-        IReadOnlyList<BindingScope> scopes)
+    /// <summary>
+    /// Locates Python function scopes and maps statements while linking their enclosing scopes.
+    /// </summary>
+    public static List<BindingScope> FunctionScopes(string clean, string quoted,
+        IReadOnlyList<StatementScanner.Span> statements, CancellationToken token, out BindingScope?[] innerAt)
     {
-        var inner = new BindingScope?[statements.Count];
-        var si = 0;
-        var stack = new List<BindingScope>();
+        var scopes = new List<BindingScope>();
+        var active = new Stack<BindingScope>();
+        innerAt = new BindingScope?[statements.Count];
         for (var i = 0; i < statements.Count; i++)
         {
-            var start = statements[i].Start;
-            while (si < scopes.Count && scopes[si].Start <= start)
+            var span = statements[i];
+            token.ThrowIfCancellationRequested();
+            while (active.TryPeek(out var enclosing) && enclosing.End < span.Start)
             {
-                stack.Add(scopes[si]);
-                si++;
+                active.Pop();
             }
 
-            while (stack.Count > 0 && stack[^1].End < start)
+            active.TryPeek(out var parent);
+            if (PythonHeaders.Read(clean, quoted, span, token) is not { } header)
             {
-                stack.RemoveAt(stack.Count - 1);
+                innerAt[i] = parent;
+                continue;
             }
 
-            inner[i] = stack.Count == 0 ? null : stack[^1];
+            var headerEnd = header.End;
+            var end = ReadBlock(clean, statements, i, headerEnd).End;
+            if (headerEnd > end)
+            {
+                headerEnd = end;
+            }
+
+            var scope = new BindingScope
+            {
+                Start = span.Start,
+                End = end,
+                Name = header.Name,
+                HeaderEnd = headerEnd,
+                ReturnAnnotation = header.ReturnAnnotation,
+                Names = new Dictionary<string, TypeRef>(StringComparer.Ordinal),
+                Parameters = header.Parameters,
+                Symbols = new SymbolList(),
+                History = new(),
+                Enclosing = parent
+            };
+            scopes.Add(scope);
+            active.Push(scope);
+            innerAt[i] = scope;
         }
 
-        return inner;
+        return scopes;
+    }
+
+    /// <summary>
+    /// Finds the statements that always run in their scope: at its base indentation, and not in the suite of a
+    /// compound statement on the same line.
+    /// </summary>
+    public static bool[] Unconditional(string clean, IReadOnlyList<StatementScanner.Span> statements,
+        BindingScope?[] innerAt)
+    {
+        var definite = new bool[statements.Count];
+        var indents = new Dictionary<BindingScope, int>();
+        for (var i = 0; i < statements.Count; i++)
+        {
+            var span = statements[i];
+            var inner = innerAt[i];
+            if (inner?.Start == span.Start)
+            {
+                continue;
+            }
+
+            if (i > 0 && clean.AsSpan(statements[i - 1].End, span.Start - statements[i - 1].End).IndexOfAny('\n', '\r') < 0)
+            {
+                definite[i] = definite[i - 1];
+                continue;
+            }
+
+            var indent = span.Start - (clean.AsSpan(0, span.Start).LastIndexOfAny('\n', '\r') + 1);
+            var expected = 0;
+            if (inner != null && !indents.TryGetValue(inner, out expected))
+            {
+                indents.Add(inner, expected = indent);
+            }
+
+            definite[i] = indent == expected && !CompoundKeywords.Any(word => Keyword(clean, span.Start, span.End, word));
+        }
+
+        return definite;
     }
 }

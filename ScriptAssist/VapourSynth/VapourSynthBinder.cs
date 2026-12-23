@@ -1,3 +1,4 @@
+using static HanumanInstitute.ScriptAssist.VapourSynth.VapourSynthBindingTargets;
 using static HanumanInstitute.ScriptAssist.VapourSynth.VapourSynthClassRanges;
 using static HanumanInstitute.ScriptAssist.VapourSynth.VapourSynthScopeLinks;
 
@@ -8,50 +9,41 @@ namespace HanumanInstitute.ScriptAssist.VapourSynth;
 /// </summary>
 internal static class VapourSynthBinder
 {
+    // A parsed Python module probes optional imports and aliases as well as existing files.
+    internal const int PythonLookupLimit = 4096;
+
+    // Skips compound statements whose suite is not bound. Declarations and other targets are handled earlier.
+    private static readonly string[] SkippedKeywords =
+    [
+        "def", "if", "elif", "else", "while", "try", "finally", "return", "pass", "raise", "assert", "yield",
+        "async", "lambda", "global"
+    ];
+
     /// <summary>
     /// Last assignment at or before the caret wins; seeded <c>vs</c>/<c>core</c> names are overwritten when rebound.
     /// </summary>
-    public static DocumentBindings Bind(string text, IReadOnlyList<Symbol> catalog, LexerOptions lexer,
-        CancellationToken token, string? documentPath = null, IIncludeSource? read = null,
-        IncludeCache? includes = null)
-    {
-        return Bind(PreparedDocument.Create(text, lexer, token), catalog, lexer, token, documentPath, read, includes);
-    }
-
     public static DocumentBindings Bind(PreparedDocument prepared, IReadOnlyList<Symbol> catalog, LexerOptions lexer,
         CancellationToken token, string? documentPath = null, IIncludeSource? read = null,
-        IncludeCache? includes = null)
+        IncludeCache<VapourSynthModuleParse>? includes = null)
     {
         var clean = prepared.Masked.Code;
-        var quoted = prepared.Quoted.Code;
-        var names = new Dictionary<string, TypeRef>(StringComparer.Ordinal)
-        {
-            ["vs"] = VapourSynthTypes.Module,
-            ["vapoursynth"] = VapourSynthTypes.Module,
-            ["core"] = VapourSynthTypes.Core
-        };
+        var quoted = prepared.Quoted;
+        var statements = prepared.Statements;
+        var scopes = FunctionScopes(clean, quoted, statements, token, out var innerAt);
+        var definite = Unconditional(clean, statements, innerAt);
+        var classes = ClassRanges(clean, statements, token);
+        var session = new IncludeSession<VapourSynthModuleParse>(includes, read, lexer, token, PythonLookupLimit);
+        var state = new VapourSynthBindingState(new(session), documentPath, VapourSynthCatalogIndex.Build(catalog),
+            token, new(StringComparer.Ordinal), new(), scopes, new());
+        state.Write("vs", VapourSynthTypes.Module);
+        state.Write("vapoursynth", VapourSynthTypes.Module);
+        state.Write("core", VapourSynthTypes.Core);
         foreach (var builtin in VapourSynthPythonPrelude.Builtins)
         {
-            names[builtin.Name] = VapourSynthTypes.Function(builtin);
-        }
-        var scriptModules = new Dictionary<string, IReadOnlyList<Symbol>>(StringComparer.Ordinal);
-        var modulesByPath = new Dictionary<string, SymbolList>(StringComparer.Ordinal);
-        var buffer = new SymbolList();
-        var index = VapourSynthCatalogIndex.Build(catalog);
-        var statements = prepared.Statements;
-        var scopes = FunctionScopes(clean, quoted, statements);
-        LinkEnclosing(scopes);
-        var innerAt = MapInnermost(statements, scopes);
-        var classes = ClassRanges(clean, quoted, statements);
-        var deferred = new List<int>();
-        var writes = new List<NameWrite>();
-        var visible = new VisibleCache { History = writes };
-        var cache = new IncludeSession(includes);
-        foreach (var pair in names)
-        {
-            writes.Add(new(-1, pair.Key, pair.Value));
+            state.Write(builtin.Name, new TypeRef(builtin, false));
         }
 
+        var deferred = new List<int>();
         for (var i = 0; i < statements.Count; i++)
         {
             if ((i & 63) == 0)
@@ -60,365 +52,228 @@ internal static class VapourSynthBinder
             }
 
             var span = statements[i];
-            visible.Offset = span.Start;
             var inner = innerAt[i];
-            if (PythonHeaders.IsDef(quoted, span.Start, span.End))
+            if (inner is { } self && self.Start == span.Start)
             {
-                var self = inner;
-                if (self == null || self.Start != span.Start)
+                if (OwnedByClass(self.Start, classes, self.Enclosing))
                 {
+                    state.Enter(self.Enclosing, span.Start);
+                    BindParameters(self, state);
+                }
+                else if (self.Enclosing == null)
+                {
+                    BindDefHeader(self, state);
+                }
+                else
+                {
+                    deferred.Add(i);
                     continue;
                 }
 
-                if (EnclosedByClass(self, classes))
+                if (self.HeaderEnd < span.End)
                 {
-                    BindParameters(self.Parameters, self,
-                        ForInfer(names, scriptModules, buffer, scopes, visible, self.Enclosing), index,
-                        names, buffer, visible);
-                    if (self.HeaderEnd < span.End)
-                    {
-                        deferred.Add(i);
-                    }
-
-                    continue;
+                    deferred.Add(i);
                 }
 
-                if (self.Enclosing == null)
-                {
-                    BindDefHeader(quoted, span, self, buffer, names, scriptModules, scopes, index, classes, visible);
-                    if (self.HeaderEnd < span.End)
-                    {
-                        deferred.Add(i);
-                    }
+                continue;
+            }
 
-                    continue;
+            if (OwnedByClass(span.Start, classes, inner))
+            {
+                continue;
+            }
+
+            if (inner != null)
+            {
+                if (span.Start >= inner.HeaderEnd)
+                {
+                    deferred.Add(i);
                 }
 
-                deferred.Add(i);
                 continue;
             }
 
-            if (DirectlyInClass(span.Start, classes, inner))
-            {
-                continue;
-            }
-
-            if (inner != null && span.Start < inner.HeaderEnd)
-            {
-                continue;
-            }
-
-            if (inner != null && span.Start >= inner.HeaderEnd)
-            {
-                deferred.Add(i);
-                continue;
-            }
-
-            ApplyBody(quoted, span, null, documentPath, read, scriptModules, modulesByPath, lexer, token, buffer,
-                names, scopes, index, cache, visible);
+            state.Enter(null, span.Start);
+            ApplyBody(quoted, span, state, definite[i]);
         }
 
         foreach (var i in deferred)
         {
             token.ThrowIfCancellationRequested();
             var span = statements[i];
-            visible.Offset = span.Start;
             var inner = innerAt[i];
-            if (DirectlyInClass(span.Start, classes, inner) && !PythonHeaders.IsDef(quoted, span.Start, span.End))
+            if (inner is { } self && self.Start == span.Start)
             {
-                continue;
-            }
-
-            if (PythonHeaders.IsDef(quoted, span.Start, span.End))
-            {
-                var self = inner;
-                if (self != null && self.Start == span.Start && self.Enclosing != null &&
-                    !EnclosedByClass(self, classes))
+                if (self.Enclosing != null && !OwnedByClass(self.Start, classes, self.Enclosing))
                 {
-                    BindDefHeader(quoted, span, self, buffer, names, scriptModules, scopes, index, classes, visible);
+                    BindDefHeader(self, state);
                 }
 
-                BindDefBody(quoted, span, self, names, scriptModules, buffer, scopes, index, visible, token);
+                BindDefBody(quoted, span, self, state);
                 continue;
             }
 
-            ApplyBody(quoted, span, inner, documentPath, read, scriptModules, modulesByPath, lexer, token, buffer,
-                names, scopes, index, cache, visible);
+            state.Enter(inner, span.Start);
+            ApplyBody(quoted, span, state, definite[i]);
         }
 
-        names.Remove("");
-        cache.Finish(documentPath);
-        Freeze(scopes);
-        FreezeModules(scriptModules);
-        return Current(names, scriptModules, buffer.Freeze(), scopes, writes);
+        return state.Freeze(session);
     }
 
-    private static void ApplyBody(string quoted, StatementScanner.Span span, BindingScope? scope,
-        string? documentPath, IIncludeSource? read, Dictionary<string, IReadOnlyList<Symbol>> scriptModules,
-        Dictionary<string, SymbolList> modulesByPath, LexerOptions lexer, CancellationToken token,
-        SymbolList buffer, Dictionary<string, TypeRef> names, IReadOnlyList<BindingScope> scopes,
-        VapourSynthCatalogIndex index, IncludeSession includes, VisibleCache visible,
-        SymbolList? exports = null)
+    /// <summary>
+    /// Applies a logical statement in the current document or imported module. A <paramref name="definite"/> one
+    /// always runs in its scope.
+    /// </summary>
+    internal static void ApplyBody(string quoted, StatementScanner.Span span, VapourSynthBindingState state,
+        bool definite = false)
     {
         var start = span.Start;
         var end = span.End;
-        if (Keyword(quoted, start, end, "import"))
+        if (PythonImport.Read(quoted, start, end) is { } import)
         {
-            ApplyImport(quoted, AfterKeyword(quoted, start, end, "import"), end, scope, documentPath, read,
-                scriptModules, modulesByPath, lexer, token, names, buffer, exports, includes, visible);
-            return;
+            // A conditional import may be one of several alternatives, so it only adds what it resolves.
+            ApplyImport(import, state, definite);
         }
-
-        if (Keyword(quoted, start, end, "from"))
-        {
-            ApplyFrom(quoted, AfterKeyword(quoted, start, end, "from"), end, scope, documentPath, read, scriptModules,
-                modulesByPath, lexer, token, buffer, names, includes, visible);
-            return;
-        }
-
-        if (Keyword(quoted, start, end, "del"))
-        {
-            InvalidateNames(quoted, AfterKeyword(quoted, start, end, "del"), end, scope, names, buffer, visible);
-            return;
-        }
-
-        if (Keyword(quoted, start, end, "for"))
-        {
-            InvalidateForTargets(quoted, start, end, scope, names, buffer, visible);
-            return;
-        }
-
-        if (Keyword(quoted, start, end, "class"))
-        {
-            InvalidateClass(quoted, start, end, scope, names, buffer, visible);
-            return;
-        }
-
-        if (Keyword(quoted, start, end, "with"))
-        {
-            BindWith(quoted, start, end, scope, names, scriptModules, buffer, scopes, index, visible, token);
-            return;
-        }
-
-        if (Keyword(quoted, start, end, "except"))
-        {
-            InvalidateExceptAlias(quoted, start, end, scope, names, buffer, visible);
-            return;
-        }
-
-        if (IsSkippedKeyword(quoted, start, end))
+        else if (Keyword(quoted, start, end, "from"))
         {
             return;
         }
-
-        TryAssign(quoted, start, end, scope, names, scriptModules, buffer, scopes, index, visible, token);
-    }
-
-    private static void ApplyImport(string quoted, int start, int end, BindingScope? scope, string? documentPath,
-        IIncludeSource? read, Dictionary<string, IReadOnlyList<Symbol>> scriptModules,
-        Dictionary<string, SymbolList> modulesByPath, LexerOptions lexer, CancellationToken token,
-        Dictionary<string, TypeRef> names, SymbolList buffer, SymbolList? exports, IncludeSession includes,
-        VisibleCache? visible = null)
-    {
-        foreach (var part in ParameterNames.Split(quoted[start..end]))
+        else if (Keyword(quoted, start, end, "del"))
         {
-            var spec = part.Trim();
-            if (spec.Length == 0)
+            Invalidate(Names(quoted, AfterKeyword(quoted, start, end, "del"), end, null), state);
+        }
+        else if (Keyword(quoted, start, end, "for"))
+        {
+            Invalidate(Names(quoted, AfterKeyword(quoted, start, end, "for"), end, "in"), state);
+        }
+        else if (Keyword(quoted, start, end, "class"))
+        {
+            var i = AfterKeyword(quoted, start, end, "class");
+            if (TryIdent(quoted, ref i, end, out var name))
             {
-                continue;
+                state.Write(name, TypeRef.Unknown);
             }
-
-            var aliased = ParameterNames.TryAlias(spec, out var imported, out var alias);
-            if (!aliased && imported.Contains('.', StringComparison.Ordinal))
+        }
+        else if (Keyword(quoted, start, end, "with"))
+        {
+            foreach (var (expression, alias) in WithAliases(quoted, start, end))
             {
-                alias = imported[..imported.IndexOf('.')];
+                state.Write(alias, state.Infer(expression, out _));
             }
-
-            if (imported.Length == 0 || alias.Length == 0)
-            {
-                continue;
-            }
-
-            BindImportedModule(imported, alias, aliased, scope, documentPath, read, scriptModules, modulesByPath,
-                lexer, token, names, buffer, exports, includes, visible);
+        }
+        else if (Keyword(quoted, start, end, "except"))
+        {
+            InvalidateExceptAlias(quoted, start, end, state);
+        }
+        else if (!SkippedKeywords.Any(word => Keyword(quoted, start, end, word)))
+        {
+            TryAssign(quoted, span, state);
         }
     }
 
-    private static void ApplyFrom(string quoted, int start, int end, BindingScope? scope, string? documentPath,
-        IIncludeSource? read, Dictionary<string, IReadOnlyList<Symbol>> scriptModules,
-        Dictionary<string, SymbolList> modulesByPath, LexerOptions lexer, CancellationToken token,
-        SymbolList buffer, Dictionary<string, TypeRef> names, IncludeSession includes,
-        VisibleCache? visible = null)
+    /// <summary>
+    /// Applies import aliases and resolves dependencies against the traversal graph.
+    /// </summary>
+    internal static void ApplyImport(PythonImport import, VapourSynthBindingState state, bool definite = false)
     {
-        var i = start;
-        SkipWs(quoted, ref i, end);
-        var specStart = i;
-        while (i < end && (quoted[i] == '.' || BufferLexer.IsIdentifier(quoted[i])))
+        if (import.From == null)
         {
-            i++;
-        }
-
-        var imported = quoted[specStart..i].Trim();
-        SkipWs(quoted, ref i, end);
-        if (!Keyword(quoted, i, end, "import"))
-        {
-            return;
-        }
-
-        var list = FlattenImportList(quoted[AfterKeyword(quoted, i, end, "import")..end]);
-        var target = scope == null ? buffer : ScopeSymbols(scope);
-        var targetNames = scope == null ? names : ScopeNames(scope);
-        if (imported is "vapoursynth" or "vs")
-        {
-            foreach (var (source, alias) in ImportNames(list))
+            foreach (var (source, alias, explicitAlias) in import.Names)
             {
-                if (source == "*")
-                {
-                    continue;
-                }
-
-                var type = source == "core"
-                    ? VapourSynthTypes.Core
-                    : VapourSynthTypes.FromAnnotation(source);
+                BindImportedModule(source, alias, explicitAlias, state, definite);
+            }
+        }
+        else if (import.From is "vapoursynth" or "vs")
+        {
+            foreach (var (source, alias, _) in import.Names)
+            {
+                var type = source == "core" ? VapourSynthTypes.Core : VapourSynthTypes.FromAnnotation(source);
                 if (!type.IsUnknown)
                 {
-                    SetName(alias, type, scope, names, buffer, visible);
+                    state.Write(alias, type);
                 }
             }
-
-            return;
         }
-
-        ImportFrom(imported, list, documentPath, read, scriptModules, modulesByPath, lexer, token, target, targetNames,
-            includes, visible, scope);
+        else
+        {
+            ImportFrom(import, state, definite);
+        }
     }
 
-    private static void BindImportedModule(string imported, string alias, bool explicitAlias, BindingScope? scope,
-        string? documentPath, IIncludeSource? read, Dictionary<string, IReadOnlyList<Symbol>> scriptModules,
-        Dictionary<string, SymbolList> modulesByPath, LexerOptions lexer, CancellationToken token,
-        Dictionary<string, TypeRef> names, SymbolList buffer, SymbolList? exports, IncludeSession includes,
-        VisibleCache? visible = null)
+    // Binds a plain or dotted import and exposes its namespace where callers can browse it.
+    private static void BindImportedModule(string imported, string alias, bool explicitAlias,
+        VapourSynthBindingState state, bool definite)
     {
         if (imported is "vapoursynth" or "vs")
         {
-            SetName(alias, VapourSynthTypes.Module, scope, names, buffer, visible);
+            state.Write(alias, VapourSynthTypes.Module);
             return;
         }
 
         if (VapourSynthPythonPrelude.TryModule(imported, explicitAlias, out var prelude))
         {
-            SetName(alias, prelude, scope, names, buffer, visible);
+            state.Write(alias, prelude);
             return;
         }
 
-        var loaded = LoadModule(imported, documentPath, read, scriptModules, modulesByPath, lexer, token, includes);
-        if (loaded == null)
+        if (state.Graph.Load(imported, state.DocumentPath) is not { } loaded)
         {
+            // A dotted import leaves its root package usable.
+            if (definite && (explicitAlias || !imported.Contains('.', StringComparison.Ordinal)))
+            {
+                state.Forget(alias);
+            }
+
             return;
         }
 
-        if (!explicitAlias && imported.Contains('.', StringComparison.Ordinal))
-        {
-            BindDotted(imported, loaded.Value, scope, documentPath, read, scriptModules, modulesByPath, lexer, token,
-                names, buffer, exports, includes, visible);
-            return;
-        }
-
-        var id = AdoptModuleId(alias, loaded.Value.Id, imported, scope, names, scriptModules, buffer, visible);
-        ExportAlias(alias, VapourSynthTypes.Script(id), scope, exports);
+        var id = !explicitAlias && imported.Contains('.', StringComparison.Ordinal)
+            ? LinkDotted(imported, loaded.Id, state)
+            : AdoptModuleId(alias, loaded.Id, imported, state);
+        WriteModule(alias, id, state, state.ExportsAliases);
     }
 
-    private static void BindDotted(string imported, LoadedScript loaded, BindingScope? scope, string? documentPath,
-        IIncludeSource? read, Dictionary<string, IReadOnlyList<Symbol>> scriptModules,
-        Dictionary<string, SymbolList> modulesByPath, LexerOptions lexer, CancellationToken token,
-        Dictionary<string, TypeRef> names, SymbolList buffer, SymbolList? exports, IncludeSession includes,
-        VisibleCache? visible = null)
+    // Binds a module value and optionally its browseable namespace.
+    private static void WriteModule(string alias, string id, VapourSynthBindingState state, bool export)
     {
-        var parts = imported.Split('.');
-        if (parts.Length < 2)
-        {
-            return;
-        }
+        var type = VapourSynthTypes.Script(id);
+        state.Write(alias, type, export ? new(alias, null, SymbolKind.Namespace, ReturnType: type.Id) : null);
+    }
 
-        string? parentId = null;
-        for (var i = 0; i < parts.Length; i++)
+    // Links a dotted path to its root without publishing a separate write for each prefix.
+    private static string LinkDotted(string imported, string moduleId, VapourSynthBindingState state)
+    {
+        var graph = state.Graph;
+        var documentPath = state.DocumentPath;
+        var parts = imported.Split('.');
+        var root = parts[0];
+        var rootId = graph.Load(root, documentPath)?.Id ?? NamespaceId(documentPath, root);
+        rootId = AdoptModuleId(root, rootId, root, state);
+
+        var parentId = rootId;
+        for (var i = 1; i < parts.Length; i++)
         {
             var prefix = string.Join('.', parts, 0, i + 1);
-            string id;
-            if (i == parts.Length - 1)
-            {
-                id = loaded.Id;
-            }
-            else
-            {
-                var prefixLoaded = LoadModule(prefix, documentPath, read, scriptModules, modulesByPath, lexer, token,
-                    includes);
-                id = prefixLoaded?.Id ?? NamespaceId(documentPath, prefix);
-            }
-
-            if (i == 0)
-            {
-                parentId = AdoptModuleId(parts[0], id, prefix, scope, names, scriptModules, buffer, visible);
-                continue;
-            }
-
-            var members = MutableModule(scriptModules, parentId!);
-            UpsertChild(members, scriptModules, parts[i], id);
-            parentId = ChildId(members, parts[i], id);
+            var id = i == parts.Length - 1 ? moduleId :
+                graph.Load(prefix, documentPath)?.Id ?? NamespaceId(documentPath, prefix);
+            parentId = graph.AddChild(parentId, parts[i], id);
         }
 
-        ExportAlias(parts[0], VapourSynthTypes.Script(RootId(names, scope, parts[0],
-            parentId ?? NamespaceId(documentPath, parts[0]))), scope, exports);
+        return rootId;
     }
 
-    private static string RootId(Dictionary<string, TypeRef> names, BindingScope? scope, string alias, string fallback)
+    // Preserves child exports when a resolved package takes over its synthetic prefix.
+    private static string AdoptModuleId(string alias, string id, string specifier, VapourSynthBindingState state)
     {
-        var table = scope == null ? names : ScopeNames(scope);
-        return table.TryGetValue(alias, out var type)
-            ? VapourSynthTypes.ScriptOf(type) ?? fallback
-            : fallback;
-    }
-
-    private static string ChildId(IReadOnlyList<Symbol> members, string child, string fallback)
-    {
-        foreach (var symbol in members)
+        if (state.Names.TryGetValue(alias, out var existing) && VapourSynthTypes.ScriptOf(existing) is { } oldId &&
+            VapourSynthModuleGraph.IsPlaceholder(oldId) && !VapourSynthModuleGraph.IsPlaceholder(id) &&
+            PlaceholderPackage(oldId).Equals(RootPackage(specifier), StringComparison.Ordinal))
         {
-            if (symbol.Name.Equals(child, StringComparison.Ordinal))
-            {
-                return VapourSynthTypes.ScriptOf(new(symbol.ReturnType ?? "")) ?? fallback;
-            }
+            state.Graph.Merge(id, oldId);
         }
 
-        return fallback;
-    }
-
-    private static string AdoptModuleId(string alias, string id, string specifier, BindingScope? scope,
-        Dictionary<string, TypeRef> names, Dictionary<string, IReadOnlyList<Symbol>> scriptModules, SymbolList buffer,
-        VisibleCache? visible = null)
-    {
-        var table = scope == null ? names : ScopeNames(scope);
-        if (table.TryGetValue(alias, out var existing))
-        {
-            var oldId = VapourSynthTypes.ScriptOf(existing);
-            if (oldId != null && oldId != id)
-            {
-                if (IsPlaceholder(oldId) && !IsPlaceholder(id) &&
-                    PlaceholderPackage(oldId).Equals(RootPackage(specifier), StringComparison.Ordinal))
-                {
-                    MergeModules(scriptModules, id, oldId);
-                }
-            }
-            else if (oldId != null)
-            {
-                id = oldId;
-            }
-        }
-
-        SetName(alias, VapourSynthTypes.Script(id), scope, names, buffer, visible);
         return id;
     }
-
-    private static bool IsPlaceholder(string id) => id.Contains("::", StringComparison.Ordinal);
 
     private static string PlaceholderPackage(string id)
     {
@@ -433,210 +288,40 @@ internal static class VapourSynthBinder
         return dot < 0 ? specifier : specifier[..dot];
     }
 
-    private static string PreferId(string left, string right)
-    {
-        var leftSynthetic = left.Contains("::", StringComparison.Ordinal);
-        var rightSynthetic = right.Contains("::", StringComparison.Ordinal);
-        if (leftSynthetic && !rightSynthetic)
-        {
-            return right;
-        }
-        return left;
-    }
-
-    private static void MergeModules(Dictionary<string, IReadOnlyList<Symbol>> scriptModules, string into, string from)
-    {
-        var dest = MutableModule(scriptModules, into);
-        if (!scriptModules.TryGetValue(from, out var src) || ReferenceEquals(src, dest))
-        {
-            return;
-        }
-
-        foreach (var symbol in src)
-        {
-            UpsertMember(dest, scriptModules, symbol);
-        }
-
-        scriptModules[from] = dest;
-    }
-
-    private static void UpsertChild(SymbolList members, Dictionary<string, IReadOnlyList<Symbol>> scriptModules,
-        string child, string childId)
-    {
-        UpsertMember(members, scriptModules,
-            new(child, null, SymbolKind.Namespace, ReturnType: VapourSynthTypes.Script(childId).Id));
-    }
-
-    private static void UpsertMember(SymbolList members, Dictionary<string, IReadOnlyList<Symbol>> scriptModules,
-        Symbol incoming)
-    {
-        if (members.TryGet(incoming.Name, out var existing))
-        {
-            var existingId = existing.ReturnType is { } existingReturn
-                ? VapourSynthTypes.ScriptOf(new(existingReturn))
-                : null;
-            var incomingId = incoming.ReturnType is { } incomingReturn
-                ? VapourSynthTypes.ScriptOf(new(incomingReturn))
-                : null;
-            if (existingId != null && incomingId != null && existingId != incomingId)
-            {
-                var keep = PreferId(existingId, incomingId);
-                MergeModules(scriptModules, keep, keep == existingId ? incomingId : existingId);
-                members.Replace(incoming with { ReturnType = VapourSynthTypes.Script(keep).Id });
-                return;
-            }
-        }
-
-        members.Replace(incoming);
-    }
-
     private static string NamespaceId(string? documentPath, string prefix) =>
         (documentPath ?? "") + "::" + prefix;
 
-    private static SymbolList MutableModule(Dictionary<string, IReadOnlyList<Symbol>> scriptModules, string id)
+    private static void TryAssign(string quoted, StatementScanner.Span span, VapourSynthBindingState state)
     {
-        if (scriptModules.TryGetValue(id, out var existing) && existing is SymbolList list)
-        {
-            return list;
-        }
-
-        var created = new SymbolList();
-        if (existing != null)
-        {
-            foreach (var symbol in existing)
-            {
-                created.Replace(symbol);
-            }
-        }
-
-        scriptModules[id] = created;
-        return created;
-    }
-
-    private static void FreezeModules(Dictionary<string, IReadOnlyList<Symbol>> scriptModules)
-    {
-        foreach (var key in scriptModules.Keys)
-        {
-            if (scriptModules[key] is SymbolList list)
-            {
-                scriptModules[key] = list.Freeze();
-            }
-        }
-    }
-
-    private static void ExportAlias(string alias, TypeRef type, BindingScope? scope, SymbolList? exports)
-    {
-        var symbol = new Symbol(alias, null, SymbolKind.Namespace, ReturnType: type.Id);
-        if (scope != null)
-        {
-            ReplaceSymbol(ScopeSymbols(scope), symbol);
-        }
-
-        if (exports != null)
-        {
-            ReplaceSymbol(exports, symbol);
-        }
-    }
-
-    private static void TryAssign(string quoted, int start, int end, BindingScope? scope,
-        Dictionary<string, TypeRef> names, Dictionary<string, IReadOnlyList<Symbol>> scriptModules, SymbolList buffer,
-        IReadOnlyList<BindingScope> scopes, VapourSynthCatalogIndex index, VisibleCache visible,
-        CancellationToken token)
-    {
-        if (TryUnpackAssign(quoted, start, end, scope, names, buffer, visible))
+        if (ReadAssignment(quoted, span.Start, span.End) is not { Augmented: false } assignment)
         {
             return;
         }
 
-        var eq = ParameterNames.TopLevelKeywordEquals(quoted, start, end);
-        if (eq >= 0 && IsAugmentedAssign(quoted, start, eq))
+        if (assignment.Unpacks)
         {
+            foreach (var name in Names(quoted, assignment.Target.Start.Value, assignment.Target.End.Value, null))
+            {
+                state.Assign(name, TypeRef.Unknown, assignment.Target, span.End);
+            }
+
             return;
         }
 
-        var limit = eq < 0 ? end : eq;
-        if (!TryTargetSpan(quoted, start, limit, out var innerStart, out var innerEnd))
+        var type = ResolveAnnotation(quoted[assignment.Annotation].Trim(), state.Environment);
+        var targets = new List<Range> { assignment.Target };
+        var rhs = "";
+        var decided = false;
+        if (assignment.ValueStart >= 0)
         {
-            return;
-        }
-
-        var i = innerStart;
-        if (!TryIdent(quoted, ref i, innerEnd, out var name))
-        {
-            return;
-        }
-
-        SkipWs(quoted, ref i, innerEnd);
-        var annotation = "";
-        if (i < innerEnd && quoted[i] == ':')
-        {
-            i++;
-            var annStart = i;
-            var depth = 0;
-            while (i < innerEnd)
+            var valueStart = assignment.ValueStart;
+            while (ReadChainedTarget(quoted, ref valueStart, span.End) is { } chained)
             {
-                if ((i & 4095) == 0)
-                {
-                    token.ThrowIfCancellationRequested();
-                }
-
-                var c = quoted[i];
-                if (c is '(' or '[' or '{')
-                {
-                    depth++;
-                }
-                else if (c is ')' or ']' or '}' && depth > 0)
-                {
-                    depth--;
-                }
-                else if (depth == 0 && ParameterNames.IsKeywordAssign(quoted, i))
-                {
-                    break;
-                }
-
-                i++;
+                targets.Add(chained);
             }
 
-            annotation = quoted[annStart..i].Trim();
-        }
-
-        i = eq < 0 ? innerEnd : eq;
-        SkipWs(quoted, ref i, end);
-        var type = ResolveAnnotation(annotation, ForInfer(names, scriptModules, buffer, scopes, visible, scope));
-        var targets = new List<string> { name };
-        if (i < end && ParameterNames.IsKeywordAssign(quoted, i))
-        {
-            i++;
-            SkipWs(quoted, ref i, end);
-            while (true)
-            {
-                var saved = i;
-                if (!TryIdent(quoted, ref i, end, out var next))
-                {
-                    i = saved;
-                    break;
-                }
-
-                SkipWs(quoted, ref i, end);
-                if (i >= end || !ParameterNames.IsKeywordAssign(quoted, i))
-                {
-                    i = saved;
-                    break;
-                }
-
-                targets.Add(next);
-                i++;
-                SkipWs(quoted, ref i, end);
-            }
-
-            var rhs = quoted[i..end].Trim();
-            var inferred = VapourSynthTypeWalker.Infer(rhs, ForInfer(names, scriptModules, buffer, scopes, visible, scope),
-                index, token);
-            if (inferred.IsRoot)
-            {
-                inferred = TypeRef.Unknown;
-            }
-
+            rhs = quoted[valueStart..span.End].Trim();
+            var inferred = state.Infer(rhs, out decided);
             if (!inferred.IsUnknown)
             {
                 type = inferred;
@@ -649,22 +334,21 @@ internal static class VapourSynthBinder
 
         foreach (var target in targets)
         {
-            if (type.IsUnknown && IsKnownName(target, scope, names))
+            var name = quoted[target];
+            if (!type.IsUnknown || decided || !KeepPreviousType(name, state.Names, rhs, span.Unclosed))
             {
-                continue;
+                state.Assign(name, type, target, span.End);
             }
-
-            SetName(target, type, scope, names, buffer, visible);
         }
     }
 
-    internal static string? ResolveAnnotationId(string annotation, DocumentBindings? bindings)
+    internal static string? ResolveAnnotationId(string? annotation, DocumentBindings? bindings)
     {
         var type = ResolveAnnotation(annotation, bindings);
         return type.IsUnknown ? null : type.Id;
     }
 
-    private static TypeRef ResolveAnnotation(string annotation, DocumentBindings? bindings)
+    private static TypeRef ResolveAnnotation(string? annotation, DocumentBindings? bindings)
     {
         var type = VapourSynthTypes.FromAnnotation(annotation);
         if (!type.IsUnknown)
@@ -673,7 +357,7 @@ internal static class VapourSynthBinder
         }
 
         var ident = VapourSynthTypes.AnnotationName(annotation);
-        if (ident != null && bindings?.Names.TryGetValue(ident, out var aliased) == true)
+        if (ident != null && bindings?.TryName(ident, out var aliased) == true)
         {
             return aliased;
         }
@@ -681,589 +365,171 @@ internal static class VapourSynthBinder
         return type;
     }
 
-    private static void BindWith(string quoted, int start, int end, BindingScope? scope,
-        Dictionary<string, TypeRef> names, Dictionary<string, IReadOnlyList<Symbol>> scriptModules, SymbolList buffer,
-        IReadOnlyList<BindingScope> scopes, VapourSynthCatalogIndex index, VisibleCache visible,
-        CancellationToken token)
+    // Clears names rebound to a value that is not inferred.
+    private static void Invalidate(IEnumerable<string> names, VapourSynthBindingState state)
     {
-        var header = WithHeader(quoted, start, end);
-        foreach (var part in ParameterNames.Split(header))
+        foreach (var name in names)
         {
-            if (!ParameterNames.TryAlias(part, out var expression, out var alias) || !IsLocalName(alias))
-            {
-                continue;
-            }
-
-            var bindings = ForInfer(names, scriptModules, buffer, scopes, visible, scope);
-            var type = VapourSynthTypeWalker.Infer(expression, bindings, index, token);
-            if (type.IsRoot)
-            {
-                type = TypeRef.Unknown;
-            }
-
-            SetName(alias, type, scope, names, buffer, visible);
+            state.Write(name, TypeRef.Unknown);
         }
     }
 
-    private static string WithHeader(string quoted, int start, int end)
-    {
-        var i = AfterKeyword(quoted, start, end, "with");
-        var depth = 0;
-        var quote = '\0';
-        for (var n = i; n < end; n++)
-        {
-            var c = quoted[n];
-            if (quote != '\0')
-            {
-                if (c == '\\' && n + 1 < end)
-                {
-                    n++;
-                    continue;
-                }
-
-                if (c == quote)
-                {
-                    quote = '\0';
-                }
-
-                continue;
-            }
-
-            if (c is '"' or '\'')
-            {
-                quote = c;
-            }
-            else if (c is '(' or '[' or '{')
-            {
-                depth++;
-            }
-            else if (c is ')' or ']' or '}' && depth > 0)
-            {
-                depth--;
-            }
-            else if (c == ':' && depth == 0)
-            {
-                end = n;
-                break;
-            }
-        }
-
-        return ExpressionParts.UnwrapParentheses(quoted[i..end]).Trim();
-    }
-
-    private static bool IsLocalName(string name)
-    {
-        if (name.Length == 0 || !BufferLexer.IsIdentifier(name[0]) || char.IsDigit(name[0]))
-        {
-            return false;
-        }
-
-        for (var i = 1; i < name.Length; i++)
-        {
-            if (!BufferLexer.IsIdentifier(name[i]))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static void InvalidateNames(string quoted, int start, int end, BindingScope? scope,
-        Dictionary<string, TypeRef> names, SymbolList buffer, VisibleCache? visible = null)
-    {
-        foreach (var name in BindingTargets(quoted, start, end, null))
-        {
-            SetName(name, TypeRef.Unknown, scope, names, buffer, visible);
-        }
-    }
-
-    private static void InvalidateForTargets(string quoted, int start, int end, BindingScope? scope,
-        Dictionary<string, TypeRef> names, SymbolList buffer, VisibleCache? visible = null)
-    {
-        foreach (var name in BindingTargets(quoted, AfterKeyword(quoted, start, end, "for"), end, "in"))
-        {
-            SetName(name, TypeRef.Unknown, scope, names, buffer, visible);
-        }
-    }
-
-    private static void InvalidateExceptAlias(string quoted, int start, int end, BindingScope? scope,
-        Dictionary<string, TypeRef> names, SymbolList buffer, VisibleCache? visible)
+    private static void InvalidateExceptAlias(string quoted, int start, int end, VapourSynthBindingState state)
     {
         var i = AfterKeyword(quoted, start, end, "except");
-        if (i < end && quoted[i] == '*')
+        var colon = ExpressionParts.IndexOutsideBrackets(quoted, ':', i, end);
+        var header = quoted[i..(colon < 0 ? end : colon)];
+        if (ParameterNames.TryAlias(header, out _, out var alias) && BufferLexer.IsIdentifierToken(alias))
         {
-            i++;
-        }
-
-        while (i < end)
-        {
-            SkipWs(quoted, ref i, end);
-            if (i >= end || quoted[i] == ':')
-            {
-                return;
-            }
-
-            if (Keyword(quoted, i, end, "as"))
-            {
-                i = AfterKeyword(quoted, i, end, "as");
-                if (TryIdent(quoted, ref i, end, out var name))
-                {
-                    SetName(name, TypeRef.Unknown, scope, names, buffer, visible);
-                }
-
-                return;
-            }
-
-            if (quoted[i] is '(' or '[')
-            {
-                var close = quoted[i] == '(' ? ')' : ']';
-                i = SkipBalanced(quoted, i, end, quoted[i], close);
-                continue;
-            }
-
-            if (!TryIdent(quoted, ref i, end, out _))
-            {
-                i++;
-            }
+            state.Write(alias, TypeRef.Unknown);
         }
     }
 
-    private static bool TryUnpackAssign(string quoted, int start, int end, BindingScope? scope,
-        Dictionary<string, TypeRef> names, SymbolList buffer, VisibleCache visible)
+    // Retains value inference during unresolved writes and clears stale aliases on complete assignments.
+    private static bool KeepPreviousType(string name, Dictionary<string, TypeRef> names,
+        string rhs, bool unclosed)
     {
-        var eq = ParameterNames.TopLevelKeywordEquals(quoted, start, end);
-        if (eq < 0)
+        if (!names.TryGetValue(name, out var previous) || previous.IsUnknown)
         {
             return false;
         }
 
-        var i = start;
-        SkipWs(quoted, ref i, eq);
-        if (i >= eq)
+        var alias = previous.Callable != null || previous == VapourSynthTypes.Module ||
+            previous == VapourSynthTypes.Core || VapourSynthTypes.ScriptOf(previous) != null ||
+            VapourSynthTypes.NamespaceOf(previous) != null || VapourSynthPythonPrelude.Members(previous) != null;
+        return !alias || unclosed || !HasCompleteValue(rhs);
+    }
+
+    // Treats an RHS that is still being typed as pending, including unfinished strings.
+    private static bool HasCompleteValue(string rhs)
+    {
+        if (rhs.Length == 0 || rhs[^1] is '.' or '+' or '-' or '*' or '/' or '%' or '|' or '&' or '^' or '~' or
+            '<' or '>' or '=' or ':' or '!' or '\\')
         {
             return false;
         }
 
-        if (IsAugmentedAssign(quoted, start, eq))
+        var i = 0;
+        for (var quote = rhs.AsSpan().IndexOfAny('"', '\''); quote >= 0;
+            quote = rhs.AsSpan(i).IndexOfAny('"', '\''))
         {
-            return false;
-        }
-
-        if (!TryTargetSpan(quoted, start, eq, out var innerStart, out var innerEnd))
-        {
-            return false;
-        }
-
-        i = innerStart;
-        var unpack = i < innerEnd && quoted[i] is '[' or '*';
-        if (!unpack)
-        {
-            if (!TryIdent(quoted, ref i, innerEnd, out _))
+            i += quote;
+            if (!StatementScanner.SkipStringLiteral(rhs, ref i, rhs.Length))
             {
                 return false;
             }
-
-            SkipWs(quoted, ref i, innerEnd);
-            unpack = i < innerEnd && quoted[i] is ',' or '*';
-        }
-
-        if (!unpack)
-        {
-            return false;
-        }
-
-        foreach (var name in BindingTargets(quoted, start, eq, null))
-        {
-            SetName(name, TypeRef.Unknown, scope, names, buffer, visible);
         }
 
         return true;
     }
 
-    private static bool IsAugmentedAssign(string quoted, int start, int eq) =>
-        eq > start && quoted[eq - 1] is '*' or '+' or '-' or '/' or '%' or '&' or '|' or '^' or '@' or ':';
-
-    private static bool TryTargetSpan(string quoted, int start, int limit, out int innerStart, out int innerEnd)
+    // Resolves the header in its enclosing environment before publishing the callable.
+    private static void BindDefHeader(BindingScope self, VapourSynthBindingState state)
     {
-        innerStart = start;
-        innerEnd = limit;
-        SkipWs(quoted, ref innerStart, innerEnd);
-        while (innerEnd > innerStart && char.IsWhiteSpace(quoted[innerEnd - 1]))
-        {
-            innerEnd--;
-        }
-
-        while (innerStart < innerEnd && quoted[innerStart] == '(')
-        {
-            var close = SkipBalanced(quoted, innerStart, innerEnd, '(', ')');
-            if (close != innerEnd)
-            {
-                break;
-            }
-
-            innerStart++;
-            innerEnd--;
-            SkipWs(quoted, ref innerStart, innerEnd);
-            while (innerEnd > innerStart && char.IsWhiteSpace(quoted[innerEnd - 1]))
-            {
-                innerEnd--;
-            }
-        }
-
-        return innerStart < innerEnd;
+        state.Enter(self.Enclosing, self.Start);
+        var returnType = ResolveAnnotationId(self.ReturnAnnotation, state.Environment);
+        BindParameters(self, state);
+        state.Enter(self.Enclosing, self.Start);
+        state.Write(self.Name, null,
+            new(self.Name, self.Parameters as string[] ?? [..self.Parameters], ReturnType: returnType, Offset: self.Start));
     }
 
-    private static IEnumerable<string> BindingTargets(string quoted, int start, int end, string? stop) =>
-        VapourSynthBindingTargets.Names(quoted, start, end, stop);
-
-    private static int SkipBalanced(string quoted, int start, int end, char open, char close)
+    private static void BindDefBody(string quoted, StatementScanner.Span span, BindingScope self,
+        VapourSynthBindingState state)
     {
-        var depth = 1;
-        var i = start + 1;
-        while (i < end && depth > 0)
-        {
-            if (quoted[i] is '"' or '\'')
-            {
-                SkipString(quoted, ref i, end);
-                continue;
-            }
-
-            if (quoted[i] == open)
-            {
-                depth++;
-            }
-            else if (quoted[i] == close)
-            {
-                depth--;
-            }
-
-            i++;
-        }
-
-        return i;
-    }
-
-    private static void SkipString(string quoted, ref int i, int end)
-    {
-        var quote = quoted[i++];
-        while (i < end)
-        {
-            if (quoted[i] == '\\' && i + 1 < end)
-            {
-                i += 2;
-                continue;
-            }
-
-            if (quoted[i++] == quote)
-            {
-                return;
-            }
-        }
-    }
-
-    private static void InvalidateClass(string quoted, int start, int end, BindingScope? scope,
-        Dictionary<string, TypeRef> names, SymbolList buffer, VisibleCache? visible = null)
-    {
-        var i = AfterKeyword(quoted, start, end, "class");
-        if (TryIdent(quoted, ref i, end, out var name))
-        {
-            SetName(name, TypeRef.Unknown, scope, names, buffer, visible);
-        }
-    }
-
-    private static bool IsKnownName(string name, BindingScope? scope, Dictionary<string, TypeRef> names)
-    {
-        var table = scope == null ? names : ScopeNames(scope);
-        return table.TryGetValue(name, out var typed) && !typed.IsUnknown;
-    }
-
-    private static void SetName(string name, TypeRef type, BindingScope? scope, Dictionary<string, TypeRef> names,
-        SymbolList? buffer = null, VisibleCache? visible = null)
-    {
-        if (scope != null)
-        {
-            ScopeNames(scope)[name] = type;
-            RemoveSymbol(ScopeSymbols(scope), name);
-            visible?.NoteName(scope, name, type);
-            return;
-        }
-
-        names[name] = type;
-        if (buffer != null)
-        {
-            RemoveSymbol(buffer, name);
-        }
-
-        visible?.NoteName(null, name, type);
-    }
-
-    private static void BindFunction(Symbol symbol, BindingScope? scope, SymbolList buffer,
-        Dictionary<string, TypeRef> names, VisibleCache? visible = null)
-    {
-        if (scope != null)
-        {
-            ScopeNames(scope).Remove(symbol.Name);
-            ReplaceSymbol(ScopeSymbols(scope), symbol);
-            visible?.NoteFunction(scope, symbol);
-            return;
-        }
-
-        names.Remove(symbol.Name);
-        ReplaceSymbol(buffer, symbol);
-        visible?.NoteFunction(null, symbol);
-    }
-
-    private static void ReplaceSymbol(SymbolList target, Symbol symbol) =>
-        target.Replace(symbol);
-
-    private static void RemoveSymbol(SymbolList target, string name) =>
-        target.Remove(name);
-
-    private static void Freeze(IReadOnlyList<BindingScope> scopes)
-    {
-        foreach (var scope in scopes)
-        {
-            if (scope.Symbols is SymbolList list)
-            {
-                scope.Symbols = list.Freeze();
-            }
-        }
-    }
-
-    private static void BindDefHeader(string quoted, StatementScanner.Span span, BindingScope self,
-        SymbolList buffer, Dictionary<string, TypeRef> names, Dictionary<string, IReadOnlyList<Symbol>> scriptModules,
-        IReadOnlyList<BindingScope> scopes, VapourSynthCatalogIndex index,
-        IReadOnlyList<(int Start, int End)> classes, VisibleCache visible)
-    {
-        if (self.Start != span.Start)
-        {
-            return;
-        }
-
-        var header = ForInfer(names, scriptModules, buffer, scopes, visible, self.Enclosing);
-        var bound = new List<(string Name, TypeRef Type)>();
-        foreach (var parameter in self.Parameters)
-        {
-            var name = ParameterNames.LocalName(parameter);
-            if (name == null)
-            {
-                continue;
-            }
-
-            var type = ParameterNames.OfPython(parameter) == null
-                ? TypeRef.Unknown
-                : ParameterType(parameter, name, header, index);
-            bound.Add((name, type));
-        }
-
-        var returnType = self.Async || self.ParenClose < 0
-            ? null
-            : VapourSynthFunctions.ReturnId(quoted, self.ParenClose, header);
-        foreach (var (name, type) in bound)
-        {
-            SetName(name, type, self, names, buffer, visible);
-        }
-
-        if (EnclosedByClass(self, classes))
-        {
-            return;
-        }
-
-        var parameters = self.Parameters as string[] ?? [..self.Parameters];
-        BindFunction(new(self.Name, parameters, ReturnType: returnType, Offset: self.Start), self.Enclosing,
-            buffer, names, visible);
-    }
-
-    private static void BindDefBody(string quoted, StatementScanner.Span span, BindingScope? self,
-        Dictionary<string, TypeRef> names, Dictionary<string, IReadOnlyList<Symbol>> scriptModules, SymbolList buffer,
-        IReadOnlyList<BindingScope> scopes, VapourSynthCatalogIndex index, VisibleCache visible,
-        CancellationToken token)
-    {
-        if (self == null || self.Start != span.Start || self.HeaderEnd >= span.End)
-        {
-            return;
-        }
-
         var i = self.HeaderEnd;
         SkipWs(quoted, ref i, span.End);
         if (i < span.End)
         {
-            TryAssign(quoted, i, span.End, self, names, scriptModules, buffer, scopes, index, visible, token);
+            state.Enter(self, i);
+            TryAssign(quoted, span with { Start = i }, state);
         }
     }
 
-    private static List<BindingScope> FunctionScopes(string clean, string quoted,
-        IReadOnlyList<StatementScanner.Span> statements)
+    // Types every parameter in the enclosing scope, then introduces them into their own.
+    private static void BindParameters(BindingScope scope, VapourSynthBindingState state)
     {
-        var scopes = new List<BindingScope>();
-        for (var i = 0; i < statements.Count; i++)
+        var environment = state.Environment;
+        var parameters = new List<(string Name, TypeRef Type)>();
+        foreach (var parameter in scope.Parameters)
         {
-            var span = statements[i];
-            if (!PythonHeaders.TryDef(quoted, span.Start, span.End, out var name, out var open, out var async))
+            var text = parameter.Trim();
+            var parsed = ParameterNames.ReadPython(text);
+            if (parsed.Name is { } name)
             {
-                continue;
+                parameters.Add((name, parsed.Variadic ? TypeRef.Unknown : ParameterType(text, parsed, environment, state)));
             }
-
-            var close = FunctionHeaders.MatchingClose(clean, open, span.End);
-            if (close < 0)
-            {
-                close = -1;
-            }
-
-            var listEnd = close < 0 ? span.End : close;
-            if (listEnd <= open)
-            {
-                continue;
-            }
-
-            var parameters = ParameterNames.Split(quoted[(open + 1)..listEnd]);
-            var headerEnd = close < 0 ? span.End : HeaderColon(clean, close);
-            var end = BlockEnd(clean, statements, i, span, headerEnd);
-            if (headerEnd > end)
-            {
-                headerEnd = end;
-            }
-
-            scopes.Add(new()
-            {
-                Start = span.Start,
-                End = end,
-                Name = name,
-                HeaderEnd = headerEnd,
-                ParenClose = close,
-                Async = async,
-                Names = new Dictionary<string, TypeRef>(StringComparer.Ordinal),
-                Parameters = parameters,
-                Symbols = new SymbolList()
-            });
         }
 
-        return scopes;
-    }
-
-    private static void BindParameters(IReadOnlyList<string> parameters, BindingScope scope,
-        DocumentBindings bindings, VapourSynthCatalogIndex index, Dictionary<string, TypeRef> names,
-        SymbolList buffer, VisibleCache visible)
-    {
-        foreach (var parameter in parameters)
+        state.Enter(scope, scope.Start);
+        foreach (var (name, type) in parameters)
         {
-            var name = ParameterNames.LocalName(parameter);
-            if (name == null)
-            {
-                continue;
-            }
-
-            var type = ParameterNames.OfPython(parameter) == null
-                ? TypeRef.Unknown
-                : ParameterType(parameter, name, bindings, index);
-            SetName(name, type, scope, names, buffer, visible);
+            state.Write(name, type);
         }
     }
 
-    private static TypeRef ParameterType(string parameter, string name, DocumentBindings bindings,
-        VapourSynthCatalogIndex index)
+    // Resolves the annotation, default expression, or the conventional clip and core parameters.
+    private static TypeRef ParameterType(string text, ParameterNames.PythonParameter parsed,
+        DocumentBindings environment, VapourSynthBindingState state)
     {
-        var text = parameter.Trim();
-        var eq = ParameterNames.KeywordEqualsIndex(text);
-        var colon = text.IndexOf(':');
-        var type = TypeRef.Unknown;
-        if (colon > 0 && (eq < 0 || colon < eq))
+        var type = ResolveAnnotation(parsed.Type, environment);
+        if (type.IsUnknown && parsed.DefaultOffset >= 0)
         {
-            var annotation = (eq < 0 ? text[(colon + 1)..] : text[(colon + 1)..eq]).Trim();
-            type = ResolveAnnotation(annotation, bindings);
+            type = state.Infer(text[(parsed.DefaultOffset + 1)..].Trim(), out _);
         }
 
-        if (type.IsUnknown && eq >= 0)
-        {
-            type = VapourSynthTypeWalker.Infer(text[(eq + 1)..].Trim(), bindings, index);
-        }
-
-        if (type.IsUnknown && name == "clip")
-        {
-            type = VapourSynthTypes.VideoNode;
-        }
-
-        return type;
+        return !type.IsUnknown ? type :
+            parsed.Name == "clip" ? VapourSynthTypes.VideoNode :
+            parsed.Name == "core" ? VapourSynthTypes.Core : type;
     }
 
-    private static DocumentBindings ForInfer(Dictionary<string, TypeRef> names,
-        Dictionary<string, IReadOnlyList<Symbol>> scriptModules, SymbolList buffer,
-        IReadOnlyList<BindingScope> scopes, VisibleCache visible, BindingScope? inner)
+    // Applies explicit imports and public wildcard re-exports to the selected scope.
+    private static void ImportFrom(PythonImport import, VapourSynthBindingState state, bool definite)
     {
-        if (inner == null)
-        {
-            visible.Reset();
-            return Current(names, scriptModules, buffer, scopes);
-        }
-
-        visible.Ensure(inner, names, buffer);
-        return Current(visible.Names!, scriptModules, visible.Symbols(buffer), scopes);
-    }
-
-    private static void ImportFrom(string imported, string list, string? documentPath, IIncludeSource? read,
-        Dictionary<string, IReadOnlyList<Symbol>> scriptModules, Dictionary<string, SymbolList> modulesByPath,
-        LexerOptions lexer, CancellationToken token, SymbolList target, Dictionary<string, TypeRef>? names,
-        IncludeSession includes, VisibleCache? visible = null, BindingScope? scope = null)
-    {
-        list = FlattenImportList(list);
-        var prelude = VapourSynthPythonPrelude.TryModule(imported, true, out _);
-        var script = prelude
+        var imported = import.From!;
+        var script = VapourSynthPythonPrelude.TryModule(imported, true, out _)
             ? null
-            : LoadModule(imported, documentPath, read, scriptModules, modulesByPath, lexer, token, includes);
-        foreach (var (source, alias) in ImportNames(list))
+            : state.Graph.Load(imported, state.DocumentPath);
+        foreach (var (source, alias, _) in import.Names)
         {
             if (VapourSynthPythonPrelude.TryMember(imported, source, out var member))
             {
-                var shown = member.Name == alias ? member : member with { Name = alias };
-                if (names != null && member.Kind == SymbolKind.Namespace && member.ReturnType is { Length: > 0 } id &&
-                    id.StartsWith("py:", StringComparison.Ordinal))
+                if (member.Kind == SymbolKind.Namespace)
                 {
-                    SetName(alias, new(id), scope, names, target, visible);
+                    state.Write(alias, new TypeRef(member.ReturnType!));
                 }
                 else
                 {
-                    Export(shown, target, names, visible, scope);
+                    Export(member, alias, state);
                 }
-
-                continue;
             }
-
-            if (source == "*")
+            else if (source == "*")
             {
-                if (script == null)
-                {
-                    continue;
-                }
-
-                if (target.Owns(script.Value.Members))
+                if (script == null || state.Symbols.Owns(script.Value.Members))
                 {
                     continue;
                 }
 
                 foreach (var symbol in script.Value.Members)
                 {
-                    if (symbol.Name.StartsWith('_'))
+                    if (!symbol.Name.StartsWith('_'))
                     {
-                        continue;
+                        Export(symbol, symbol.Name, state);
                     }
-
-                    Export(symbol, target, names, visible, scope);
                 }
-
-                continue;
             }
-
-            var match = script?.Members.FirstOrDefault(x => x.Name.Equals(source, StringComparison.Ordinal));
-            if (match != null)
+            else if (script is { } module && module.Members.TryGet(source, out var match))
             {
-                Export(match.Name == alias ? match : match with { Name = alias }, target, names, visible, scope);
-                continue;
+                Export(match, alias, state);
             }
-
-            var nested = LoadModule(JoinImport(imported, source), documentPath, read, scriptModules, modulesByPath,
-                lexer, token, includes);
-            BindImported(nested, alias, target, names, visible, scope);
+            else if (state.Graph.Load(JoinImport(imported, source), state.DocumentPath) is { } nested)
+            {
+                WriteModule(alias, nested.Id, state, export: true);
+            }
+            else if (definite)
+            {
+                state.Forget(alias);
+            }
         }
     }
 
@@ -1277,446 +543,11 @@ internal static class VapourSynthBinder
         return imported.All(static c => c == '.') ? imported + source : imported + "." + source;
     }
 
-    private static void BindImported(LoadedScript? script, string alias, SymbolList target,
-        Dictionary<string, TypeRef>? names, VisibleCache? visible = null, BindingScope? scope = null)
+    // Imported namespaces contribute both a value and its browseable symbol.
+    private static void Export(Symbol symbol, string alias, VapourSynthBindingState state)
     {
-        if (script == null)
-        {
-            return;
-        }
-
-        Export(new(alias, null, SymbolKind.Namespace, ReturnType: VapourSynthTypes.Script(script.Value.Id).Id),
-            target, names, visible, scope);
+        var script = VapourSynthTypes.ScriptOf(new(symbol.ReturnType ?? ""));
+        state.Write(alias, script == null ? null : VapourSynthTypes.Script(script),
+            symbol.Name == alias ? symbol : symbol with { Name = alias });
     }
-
-    private static void Export(Symbol symbol, SymbolList target, Dictionary<string, TypeRef>? names,
-        VisibleCache? visible = null, BindingScope? scope = null)
-    {
-        ReplaceSymbol(target, symbol);
-        var script = symbol.ReturnType != null ? VapourSynthTypes.ScriptOf(new(symbol.ReturnType)) : null;
-        if (script != null && names != null)
-        {
-            var type = VapourSynthTypes.Script(script);
-            names[symbol.Name] = type;
-            visible?.NoteName(scope, symbol.Name, type);
-            return;
-        }
-
-        names?.Remove(symbol.Name);
-        visible?.NoteFunction(scope, symbol);
-    }
-
-    private static IEnumerable<(string Source, string Alias)> ImportNames(string list)
-    {
-        foreach (var part in ParameterNames.Split(FlattenImportList(list)))
-        {
-            var piece = part.Trim();
-            if (piece.Length == 0)
-            {
-                continue;
-            }
-
-            if (piece == "*")
-            {
-                yield return ("*", "*");
-                continue;
-            }
-
-            ParameterNames.TryAlias(piece, out var source, out var alias);
-            if (alias.Length > 0 && source.Length > 0)
-            {
-                yield return (source, alias);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Parses column-0 exports of <paramref name="specifier"/> without binding them into a document.
-    /// </summary>
-    internal static LoadedScript? LoadPackage(string specifier, string? documentPath, IIncludeSource? read,
-        LexerOptions lexer, CancellationToken token, IncludeCache? includes) =>
-        LoadPackage(specifier, documentPath, read, lexer, token, new IncludeSession(includes));
-
-    internal static LoadedScript? LoadPackage(string specifier, string? documentPath, IIncludeSource? read,
-        LexerOptions lexer, CancellationToken token, IncludeSession includes)
-    {
-        var scriptModules = new Dictionary<string, IReadOnlyList<Symbol>>(StringComparer.Ordinal);
-        var modulesByPath = new Dictionary<string, SymbolList>(StringComparer.Ordinal);
-        return LoadModule(specifier, documentPath, read, scriptModules, modulesByPath, lexer, token, includes);
-    }
-
-    private static LoadedScript? LoadModule(string imported, string? documentPath, IIncludeSource? read,
-        Dictionary<string, IReadOnlyList<Symbol>> scriptModules, Dictionary<string, SymbolList> modulesByPath,
-        LexerOptions lexer, CancellationToken token, IncludeSession includes)
-    {
-        if (imported is "vapoursynth" or "vs" || read == null)
-        {
-            return null;
-        }
-
-        string? text = null;
-        if (includes.TryPath(imported, documentPath, out var path))
-        {
-            if (path == null)
-            {
-                return null;
-            }
-        }
-        else
-        {
-            if (!includes.CanImport())
-            {
-                return null;
-            }
-
-            var file = read.Read(imported, documentPath);
-            path = file?.Path;
-            text = file?.Text;
-            includes.SetPath(imported, documentPath, path);
-            if (file == null)
-            {
-                return null;
-            }
-        }
-
-        if (path == null)
-        {
-            return null;
-        }
-
-        if (modulesByPath.TryGetValue(path, out var existing))
-        {
-            scriptModules[path] = existing;
-            return new LoadedScript(path, existing, scriptModules);
-        }
-
-        if (includes.TryMembers(path, out var cached) &&
-            ModuleComplete(path, includes, token))
-        {
-            if (!RestoreModule(path, cached, scriptModules, modulesByPath, includes, 0) ||
-                !scriptModules.TryGetValue(path, out var restored))
-            {
-                return null;
-            }
-
-            return new LoadedScript(path, restored, scriptModules);
-        }
-
-        if (!includes.TryDepth())
-        {
-            return null;
-        }
-
-        try
-        {
-            if (text == null)
-            {
-                if (!includes.CanImport())
-                {
-                    return null;
-                }
-
-                var file = read.Read(imported, documentPath);
-                if (file == null)
-                {
-                    return null;
-                }
-
-                path = file.Value.Path;
-                text = file.Value.Text;
-            }
-
-            if (!includes.TryImport())
-            {
-                return null;
-            }
-
-            var members = new SymbolList();
-            scriptModules[path] = members;
-            modulesByPath[path] = members;
-            FillModule(text, path, members, read, scriptModules, modulesByPath, lexer, token, includes);
-            if (!includes.Limited)
-            {
-                includes.SetMembers(path, members);
-            }
-
-            return new LoadedScript(path, members, scriptModules);
-        }
-        finally
-        {
-            includes.LeaveDepth();
-        }
-    }
-
-    private static bool RestoreModule(string path, IReadOnlyList<Symbol> members,
-        Dictionary<string, IReadOnlyList<Symbol>> scriptModules, Dictionary<string, SymbolList> modulesByPath,
-        IncludeSession includes, int depth)
-    {
-        if (modulesByPath.ContainsKey(path))
-        {
-            return true;
-        }
-
-        if (depth >= IncludeCache.ImportDepthLimit)
-        {
-            return false;
-        }
-
-        var copy = new SymbolList();
-        foreach (var symbol in members)
-        {
-            copy.Replace(symbol);
-        }
-
-        scriptModules[path] = copy;
-        modulesByPath[path] = copy;
-        foreach (var symbol in copy)
-        {
-            var nested = symbol.ReturnType != null
-                ? VapourSynthTypes.ScriptOf(new(symbol.ReturnType))
-                : null;
-            if (nested == null || nested == path)
-            {
-                continue;
-            }
-
-            if (includes.TryMembers(nested, out var child))
-            {
-                RestoreModule(nested, child, scriptModules, modulesByPath, includes, depth + 1);
-            }
-        }
-
-        return true;
-    }
-
-    private static bool ModuleComplete(string path, IncludeSession includes, CancellationToken token)
-    {
-        token.ThrowIfCancellationRequested();
-        if (includes.Complete.Contains(path))
-        {
-            return true;
-        }
-
-        var walking = new HashSet<string>(StringComparer.Ordinal);
-        if (!WalkModule(path, includes, walking, token, 0))
-        {
-            return false;
-        }
-
-        foreach (var item in walking)
-        {
-            includes.Complete.Add(item);
-        }
-
-        return true;
-    }
-
-    private static bool WalkModule(string path, IncludeSession includes, HashSet<string> walking,
-        CancellationToken token, int depth)
-    {
-        token.ThrowIfCancellationRequested();
-        if (depth >= IncludeCache.ImportDepthLimit)
-        {
-            return false;
-        }
-
-        if (includes.Complete.Contains(path) || !walking.Add(path))
-        {
-            return true;
-        }
-
-        if (!includes.TryMembers(path, out var members))
-        {
-            return false;
-        }
-
-        foreach (var symbol in members)
-        {
-            var nested = symbol.ReturnType != null
-                ? VapourSynthTypes.ScriptOf(new(symbol.ReturnType))
-                : null;
-            if (nested == null || nested == path)
-            {
-                continue;
-            }
-
-            if (!WalkModule(nested, includes, walking, token, depth + 1))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static void FillModule(string text, string path, SymbolList members, IIncludeSource? read,
-        Dictionary<string, IReadOnlyList<Symbol>> scriptModules, Dictionary<string, SymbolList> modulesByPath,
-        LexerOptions lexer, CancellationToken token, IncludeSession includes)
-    {
-        var prepared = PreparedDocument.Create(text, lexer, token);
-        var clean = prepared.Masked.Code;
-        var quoted = prepared.Quoted.Code;
-        var statements = prepared.Statements;
-        var scopes = FunctionScopes(clean, quoted, statements);
-        var classes = ClassRanges(clean, quoted, statements);
-        var dummy = new Dictionary<string, TypeRef>(StringComparer.Ordinal)
-        {
-            ["vs"] = VapourSynthTypes.Module,
-            ["vapoursynth"] = VapourSynthTypes.Module,
-            ["core"] = VapourSynthTypes.Core
-        };
-        var index = VapourSynthCatalogIndex.Build([]);
-        var visible = new VisibleCache();
-        LinkEnclosing(scopes);
-        var innerAt = MapInnermost(statements, scopes);
-        for (var i = 0; i < statements.Count; i++)
-        {
-            token.ThrowIfCancellationRequested();
-            var span = statements[i];
-            var inner = innerAt[i];
-            if (DirectlyInClass(span.Start, classes, inner))
-            {
-                continue;
-            }
-
-            if (inner != null && span.Start != inner.Start)
-            {
-                continue;
-            }
-
-            if (PythonHeaders.IsDef(quoted, span.Start, span.End))
-            {
-                if (inner == null || IndentAt(clean, span.Start) != 0)
-                {
-                    continue;
-                }
-
-                if (!PythonHeaders.TryDef(quoted, span.Start, span.End, out _, out _, out var async))
-                {
-                    continue;
-                }
-
-                var parameters = inner.Parameters as string[] ?? [..inner.Parameters];
-                var returnType = async || inner.ParenClose < 0
-                    ? null
-                    : VapourSynthFunctions.ReturnId(quoted, inner.ParenClose,
-                        Current(dummy, scriptModules, members, scopes));
-                ReplaceSymbol(members, new(inner.Name, parameters, ReturnType: returnType));
-                continue;
-            }
-
-            if (Keyword(quoted, span.Start, span.End, "class") && IndentAt(clean, span.Start) == 0)
-            {
-                var at = AfterKeyword(quoted, span.Start, span.End, "class");
-                if (TryIdent(quoted, ref at, span.End, out var name))
-                {
-                    ReplaceSymbol(members, ClassExport(quoted, clean, span, classes, statements, scopes, name));
-                }
-
-                continue;
-            }
-
-            ApplyBody(quoted, span, null, path, read, scriptModules, modulesByPath, lexer, token, members, dummy,
-                scopes, index, includes, visible, members);
-        }
-    }
-
-    private static string FlattenImportList(string list)
-    {
-        var text = list.Trim();
-        if (text.StartsWith('('))
-        {
-            var close = text.LastIndexOf(')');
-            if (close > 0)
-            {
-                text = text[1..close];
-            }
-        }
-
-        return text;
-    }
-
-    internal static bool Keyword(string text, int start, int end, string word)
-    {
-        if (end - start < word.Length)
-        {
-            return false;
-        }
-
-        if (!text.AsSpan(start, word.Length).Equals(word, StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        var after = start + word.Length;
-        return after == end || !BufferLexer.IsIdentifier(text[after]);
-    }
-
-    private static bool IsSkippedKeyword(string text, int start, int end) =>
-        Keyword(text, start, end, "def") || Keyword(text, start, end, "class") ||
-        Keyword(text, start, end, "if") || Keyword(text, start, end, "elif") ||
-        Keyword(text, start, end, "else") || Keyword(text, start, end, "for") ||
-        Keyword(text, start, end, "while") || Keyword(text, start, end, "try") ||
-        Keyword(text, start, end, "except") || Keyword(text, start, end, "finally") ||
-        Keyword(text, start, end, "with") || Keyword(text, start, end, "return") ||
-        Keyword(text, start, end, "pass") || Keyword(text, start, end, "raise") ||
-        Keyword(text, start, end, "assert") || Keyword(text, start, end, "yield") ||
-        Keyword(text, start, end, "async") || Keyword(text, start, end, "lambda") ||
-        Keyword(text, start, end, "global") || Keyword(text, start, end, "del");
-
-    internal static int AfterKeyword(string text, int start, int end, string word)
-    {
-        var i = start + word.Length;
-        SkipWs(text, ref i, end);
-        return i;
-    }
-
-    internal static void SkipWs(string text, ref int i, int end)
-    {
-        while (i < end && char.IsWhiteSpace(text[i]))
-        {
-            i++;
-        }
-    }
-
-    internal static bool TryIdent(string text, ref int i, int end, out string name)
-    {
-        var start = i;
-        if (i >= end || !BufferLexer.IsIdentifier(text[i]) || char.IsDigit(text[i]))
-        {
-            name = "";
-            return false;
-        }
-
-        i++;
-        while (i < end && BufferLexer.IsIdentifier(text[i]))
-        {
-            i++;
-        }
-
-        name = text[start..i];
-        return true;
-    }
-
-    private static Dictionary<string, TypeRef> ScopeNames(BindingScope scope) =>
-        (Dictionary<string, TypeRef>)scope.Names;
-
-    private static SymbolList ScopeSymbols(BindingScope scope) => (SymbolList)scope.Symbols;
-
-    private static DocumentBindings Current(IReadOnlyDictionary<string, TypeRef> names,
-        Dictionary<string, IReadOnlyList<Symbol>> scriptModules, IReadOnlyList<Symbol> buffer,
-        IReadOnlyList<BindingScope>? scopes = null, IReadOnlyList<NameWrite>? writes = null) =>
-        new()
-        {
-            Names = names,
-            ScriptModules = scriptModules,
-            BufferSymbols = buffer,
-            Scopes = scopes ?? [],
-            Writes = writes ?? []
-        };
-
-    internal readonly record struct LoadedScript(
-        string Id,
-        IReadOnlyList<Symbol> Members,
-        IReadOnlyDictionary<string, IReadOnlyList<Symbol>> Modules);
 }

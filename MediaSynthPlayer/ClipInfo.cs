@@ -6,7 +6,7 @@ namespace HanumanInstitute.MediaSynthUI;
 /// <summary>
 /// Describes the script output before display conversion.
 /// </summary>
-public sealed class ClipInfo
+public class ClipInfo
 {
     /// <summary>
     /// Gets which engine produced the clip.
@@ -116,4 +116,4 @@ public sealed class ClipInfo
 /// <summary>
 /// A single frame-property name and display value.
 /// </summary>
-public sealed record FrameProperty(string Name, string Value);
+public record FrameProperty(string Name, string Value);

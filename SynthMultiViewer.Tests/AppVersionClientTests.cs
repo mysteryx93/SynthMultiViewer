@@ -97,7 +97,7 @@ public class AppVersionClientTests : ViewerTestsBase
         Assert.Equal("Checking for updates...", model.CheckForUpdateText);
     }
 
-    private sealed class StubHandler : HttpMessageHandler
+    private class StubHandler : HttpMessageHandler
     {
         public Uri? LastRequest { get; private set; }
         public required HttpResponseMessage Response { get; init; }

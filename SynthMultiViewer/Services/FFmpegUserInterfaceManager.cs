@@ -8,7 +8,7 @@ namespace HanumanInstitute.SynthMultiViewer.Services;
 /// <summary>
 /// Connects FFmpeg process lifecycle events to the application's job windows.
 /// </summary>
-public sealed class FFmpegUserInterfaceManager : UserInterfaceManagerBase
+public class FFmpegUserInterfaceManager : UserInterfaceManagerBase
 {
     private readonly IDialogService _dialogs;
     private readonly ConcurrentDictionary<IProcessWorker, EncodeProgressViewModel> _progress = new();

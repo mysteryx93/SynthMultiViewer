@@ -4,7 +4,7 @@ namespace HanumanInstitute.ScriptAssist;
 /// One task per configuration, including failures. A forced refresh of the same key keeps the last
 /// successful catalog when enumeration throws. Cancellation never restarts native enumeration.
 /// </summary>
-public sealed class CatalogCache(ISymbolSource source) : ISymbolCatalog
+internal class CatalogCache(ISymbolSource source)
 {
     private readonly Lock _gate = new();
     private Task<IReadOnlyList<Symbol>>? _task;
@@ -13,81 +13,77 @@ public sealed class CatalogCache(ISymbolSource source) : ISymbolCatalog
     private IReadOnlyList<Symbol>? _last;
 
     /// <summary>
-    /// Gets the configuration key last passed to <see cref="SetKey"/> or <see cref="Refresh"/>.
+    /// Updates configuration and optionally starts enumeration.
+    /// Returns whether the host changed the configured key.
     /// </summary>
-    internal string? Key
-    {
-        get
-        {
-            lock (_gate)
-            {
-                return _key;
-            }
-        }
-    }
-
-    /// <inheritdoc />
-    public void Refresh(string key, bool force = false)
+    public bool Configure(string key, bool enumerate)
     {
         lock (_gate)
         {
-            if (!force && _key == key && _task != null)
+            var changed = _key != key;
+            if ((_key ?? "") != key)
             {
-                return;
+                _task = null;
             }
 
             _key = key;
-            var previous = _lastKey == key ? _last : null;
-            _task = Task.Run(() =>
+            if (enumerate && _task == null)
             {
-                try
-                {
-                    var result = source.Enumerate().ToArray();
-                    lock (_gate)
-                    {
-                        if (_key == key)
-                        {
-                            _last = result;
-                            _lastKey = key;
-                        }
-                    }
+                Start(key);
+            }
 
-                    return (IReadOnlyList<Symbol>)result;
-                }
-                catch (Exception)
-                {
-                    return previous ?? [];
-                }
-            });
+            return changed;
         }
     }
 
-    /// <inheritdoc />
-    public void SetKey(string key)
+    /// <summary>
+    /// Forces enumeration for the current configuration, including the default before configuration.
+    /// </summary>
+    public void Refresh()
     {
         lock (_gate)
         {
-            if (_key == key)
-            {
-                return;
-            }
-
-            _key = key;
-            _task = null;
+            Start(_key ?? "");
         }
     }
 
-    /// <inheritdoc />
+    /// <summary>
+    /// Waits for the shared catalog without cancelling its native enumeration.
+    /// </summary>
     public Task<IReadOnlyList<Symbol>> GetAsync(CancellationToken token)
     {
         lock (_gate)
         {
-            if (_task == null)
-            {
-                Refresh(_key ?? "");
-            }
-
-            return _task!.WaitAsync(token);
+            return (_task ?? Start(_key ?? "")).WaitAsync(token);
         }
+    }
+
+    // Starts a worker under the cache lock and identifies the only task that may publish its result.
+    private Task<IReadOnlyList<Symbol>> Start(string key)
+    {
+        var previous = _lastKey == key ? _last : null;
+        Task<IReadOnlyList<Symbol>>? work = null;
+        work = Task.Run<IReadOnlyList<Symbol>>(() =>
+        {
+            try
+            {
+                var result = source.Enumerate();
+                lock (_gate)
+                {
+                    if (ReferenceEquals(_task, work))
+                    {
+                        _last = result;
+                        _lastKey = key;
+                    }
+                }
+
+                return result;
+            }
+            catch (Exception)
+            {
+                return previous ?? [];
+            }
+        });
+        return _task = work;
     }
 }

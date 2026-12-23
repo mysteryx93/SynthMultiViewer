@@ -3,7 +3,7 @@ namespace HanumanInstitute.ScriptAssist;
 /// <summary>
 /// A catalog or buffer symbol with optional parameters and return type.
 /// </summary>
-public sealed record Symbol(
+public record Symbol(
     string Name,
     string[]? Parameters,
     SymbolKind Kind = SymbolKind.Function,
@@ -13,6 +13,11 @@ public sealed record Symbol(
     string? Title = null,
     int? Offset = null)
 {
+    /// <summary>
+    /// Gets the physical slots parsed when the signature was declared or supplied by a catalog.
+    /// </summary>
+    internal ParameterSignature? DeclaredParameters => ParameterSignature.Describe(Parameters);
+
     /// <summary>
     /// Gets the last dotted segment of <see cref="Name"/>. Catalog identity stays on
     /// <see cref="Name"/>; hover, insight, and completion insert this.

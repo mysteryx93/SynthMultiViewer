@@ -6,7 +6,7 @@ namespace HanumanInstitute.MediaSynthUI;
 /// <summary>
 /// Owns a pixel copy that remains valid after a native frame callback returns.
 /// </summary>
-internal sealed class FrameBuffer : IDisposable
+internal class FrameBuffer : IDisposable
 {
     private byte[]? _pixels;
     private readonly int _rowSize;

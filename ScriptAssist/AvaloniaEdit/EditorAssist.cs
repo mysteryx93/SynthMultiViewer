@@ -9,11 +9,10 @@ namespace HanumanInstitute.ScriptAssist.AvaloniaEdit;
 /// <summary>
 /// Attaches catalog-driven completion, insight, and hover to an AvaloniaEdit editor.
 /// </summary>
-public sealed class EditorAssist : IDisposable
+public class EditorAssist : IDisposable
 {
     private readonly TextEditor _editor;
     private readonly IAssistSession _session;
-    private readonly EditorAssistOptions _options;
     private readonly CompletionPresenter _completion;
     private readonly InsightPresenter _insight;
     private readonly HoverPresenter _hover;
@@ -32,14 +31,13 @@ public sealed class EditorAssist : IDisposable
     /// <summary>
     /// Creates assistance for <paramref name="editor"/>. Call <see cref="Attach"/> to subscribe.
     /// </summary>
-    public EditorAssist(TextEditor editor, IAssistSession session, EditorAssistOptions? options = null)
+    public EditorAssist(TextEditor editor, IAssistSession session)
     {
         _editor = editor;
         _session = session.CheckNotNull();
-        _options = options ?? new EditorAssistOptions();
-        _completion = new(editor, _options.Hint);
-        _insight = new(editor, _options.Hover);
-        _hover = new(editor, _options.Hover);
+        _completion = new(editor);
+        _insight = new(editor);
+        _hover = new(editor);
     }
 
     /// <summary>
@@ -153,24 +151,20 @@ public sealed class EditorAssist : IDisposable
                 return;
             }
 
-            var document = _editor.Document;
-            var version = document.Version;
             var caret = _editor.CaretOffset;
             var context = _editor.DataContext;
-            var snapshot = document.CreateSnapshot();
-            var path = _session.DocumentPath;
+            var snapshot = Capture(service);
             if (!_editor.IsKeyboardFocusWithin || !_editor.IsEffectivelyVisible)
             {
                 return;
             }
 
-            var text = await MaterializeAsync(document, snapshot, version, request.Token);
-            var reply = await QueryAsync(service, text, caret, request.Token, path, showCompletion);
+            var text = await MaterializeAsync(snapshot, request.Token);
+            var reply = await snapshot.Service.GetAsync(text, caret, request.Token, snapshot.Path, showCompletion);
             if (generation != _generation || request.IsCancellationRequested ||
-                !ReferenceEquals(document, _editor.Document) || !ReferenceEquals(version, _editor.Document.Version) ||
                 caret != _editor.CaretOffset || !ReferenceEquals(context, _editor.DataContext) ||
                 !_editor.IsKeyboardFocusWithin || !_editor.IsEffectivelyVisible ||
-                CallbacksChanged(service, path))
+                !IsCurrent(snapshot))
             {
                 return;
             }
@@ -202,6 +196,14 @@ public sealed class EditorAssist : IDisposable
         }
         catch (OperationCanceledException)
         {
+        }
+        catch (Exception)
+        {
+            // Callers discard this task, so a failed analysis closes the popups instead of going unobserved.
+            if (generation == _generation)
+            {
+                Dismiss();
+            }
         }
         finally
         {
@@ -337,18 +339,14 @@ public sealed class EditorAssist : IDisposable
         _hoverRequest = request;
         _hoverGeneration++;
         var generation = _hoverGeneration;
-        var document = _editor.Document;
-        var version = document.Version;
-        var snapshot = document.CreateSnapshot();
-        var path = _session.DocumentPath;
+        var snapshot = Capture(service);
         try
         {
-            var text = await MaterializeAsync(document, snapshot, version, request.Token);
-            var reply = await QueryAsync(service, text, offset, request.Token, path, false);
+            var text = await MaterializeAsync(snapshot, request.Token);
+            var reply = await snapshot.Service.GetAsync(text, offset, request.Token, snapshot.Path, completions: false);
             if (generation != _hoverGeneration || request.IsCancellationRequested ||
-                !ReferenceEquals(document, _editor.Document) || !ReferenceEquals(version, _editor.Document.Version) ||
-                (pointer != null && offset != HoverPresenter.OffsetFromPointer(_editor, pointer)) ||
-                CallbacksChanged(service, path))
+                !IsCurrent(snapshot) ||
+                (pointer != null && offset != HoverPresenter.OffsetFromPointer(_editor, pointer)))
             {
                 return;
             }
@@ -441,12 +439,26 @@ public sealed class EditorAssist : IDisposable
         _hover.Hide();
     }
 
-    private Task<string> MaterializeAsync(TextDocument document, ITextSource snapshot, object version,
-        CancellationToken token)
+    // Captures the document revision and language context used by the asynchronous query.
+    private AnalysisSnapshot Capture(ILanguageService service)
+    {
+        var document = _editor.Document;
+        return new(document, document.Version, document.CreateSnapshot(), service, _session.DocumentPath);
+    }
+
+    // Checks the shared validity rules before applying hover, completion, or insight.
+    private bool IsCurrent(AnalysisSnapshot snapshot) =>
+        ReferenceEquals(snapshot.Document, _editor.Document) &&
+        ReferenceEquals(snapshot.Version, snapshot.Document.Version) &&
+        ReferenceEquals(snapshot.Service, _session.ResolveService()) &&
+        string.Equals(snapshot.Path, _session.DocumentPath, StringComparison.Ordinal);
+
+    // Materializes each document revision once across completion and hover requests.
+    private Task<string> MaterializeAsync(AnalysisSnapshot snapshot, CancellationToken token)
     {
         lock (_textGate)
         {
-            if (ReferenceEquals(_textDocument, document) && ReferenceEquals(_textVersion, version) &&
+            if (ReferenceEquals(_textDocument, snapshot.Document) && ReferenceEquals(_textVersion, snapshot.Version) &&
                 _text != null)
             {
                 return Task.FromResult(_text);
@@ -457,14 +469,14 @@ public sealed class EditorAssist : IDisposable
         {
             lock (_textGate)
             {
-                if (ReferenceEquals(_textDocument, document) && ReferenceEquals(_textVersion, version) &&
+                if (ReferenceEquals(_textDocument, snapshot.Document) && ReferenceEquals(_textVersion, snapshot.Version) &&
                     _text != null)
                 {
                     return _text;
                 }
             }
 
-            var text = snapshot.Text;
+            var text = snapshot.Source.Text;
             token.ThrowIfCancellationRequested();
             lock (_textGate)
             {
@@ -473,8 +485,8 @@ public sealed class EditorAssist : IDisposable
                     return text;
                 }
 
-                _textDocument = document;
-                _textVersion = version;
+                _textDocument = snapshot.Document;
+                _textVersion = snapshot.Version;
                 _text = text;
             }
 
@@ -492,17 +504,7 @@ public sealed class EditorAssist : IDisposable
         }
     }
 
-    private static Task<Reply> QueryAsync(ILanguageService service, string text, int caret,
-        CancellationToken token, string? path, bool completions)
-    {
-        if (service is LanguageService language)
-        {
-            return language.GetAsync(text, caret, token, path, completions);
-        }
-
-        return service.GetAsync(text, caret, token, path);
-    }
-
+    // Sends the captured context to the language service, omitting completion work for hover.
     private void CancelRequest()
     {
         _request?.Cancel();
@@ -511,7 +513,6 @@ public sealed class EditorAssist : IDisposable
 
     private bool Disabled() => !_session.AssistanceEnabled;
 
-    private bool CallbacksChanged(ILanguageService? service, string? path) =>
-        !ReferenceEquals(service, _session.ResolveService()) ||
-        !string.Equals(path, _session.DocumentPath, StringComparison.Ordinal);
+    private readonly record struct AnalysisSnapshot(TextDocument Document, object Version, ITextSource Source,
+        ILanguageService Service, string? Path);
 }

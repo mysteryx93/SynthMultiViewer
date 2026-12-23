@@ -486,7 +486,7 @@ public sealed class VsOutput : SafeHandle, IAsyncDisposable
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
 
     // Keep native completion separate from cancellation and the public result snapshot.
-    private sealed class Request(VsFrameStatus status, CancellationToken cancellation)
+    private class Request(VsFrameStatus status, CancellationToken cancellation)
     {
         /// <summary>
         /// Holds the managed result borrowed by completion and ready handlers.

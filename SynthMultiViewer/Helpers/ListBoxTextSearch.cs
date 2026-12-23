@@ -48,7 +48,7 @@ public static class ListBoxTextSearch
     /// </summary>
     public static void SetEnabled(ListBox list, bool value) => list.SetValue(EnabledProperty, value);
 
-    private sealed class Subscription : IDisposable
+    private class Subscription : IDisposable
     {
         private readonly ListBox _list;
         private string _term = "";

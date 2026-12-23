@@ -3,7 +3,7 @@ namespace HanumanInstitute.ScriptAssist;
 /// <summary>
 /// Comment and string rules for a language profile.
 /// </summary>
-public sealed class LexerOptions
+internal class LexerOptions
 {
     /// <summary>
     /// Gets whether <c>#</c> starts a line comment.
@@ -56,4 +56,9 @@ public sealed class LexerOptions
     /// skipping strings and comments.
     /// </summary>
     public bool PythonLineContinuations { get; init; }
+
+    /// <summary>
+    /// Gets whether <c>lambda</c> starts a function whose header can contain commas.
+    /// </summary>
+    internal bool Lambdas { get; init; }
 }

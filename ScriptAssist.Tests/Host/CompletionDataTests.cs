@@ -177,17 +177,17 @@ public class CompletionDataTests
         Assert.DoesNotContain(nameof(OverloadProvider.CurrentHeader), names);
     }
 
-    [Fact]
-    public void Update_SameSignature_ReusesHeader()
+    [Theory]
+    [InlineData(2, "Parameter 3: int [top]")]
+    [InlineData(4, "No more parameters")]
+    public void Update_NextArgument_DescribesParameter(int active, string expected)
     {
         var overload = new Symbol("Crop", ["clip", "int [left]", "int [top]"]);
         var provider = new OverloadProvider(new CallInsight([overload], 0, false));
-        var header = provider.CurrentHeader;
 
-        provider.Update(new CallInsight([overload], 2, false));
+        provider.Update(new CallInsight([overload], active, false));
 
-        Assert.Same(header, provider.CurrentHeader);
-        Assert.Equal("Parameter 3: int [top]", provider.CurrentContent);
+        Assert.Equal(expected, provider.CurrentContent);
     }
 
     [Fact]

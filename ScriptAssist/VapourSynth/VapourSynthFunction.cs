@@ -3,7 +3,7 @@ namespace HanumanInstitute.ScriptAssist.VapourSynth;
 /// <summary>
 /// One plugin function copied from a throwaway VapourSynth core.
 /// </summary>
-public sealed record VapourSynthFunction(
+public record VapourSynthFunction(
     string Namespace,
     string Name,
     string? Arguments,

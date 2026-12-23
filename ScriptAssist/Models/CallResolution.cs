@@ -3,7 +3,7 @@ namespace HanumanInstitute.ScriptAssist;
 /// <summary>
 /// Catalog overloads for a parsed callee.
 /// </summary>
-public sealed class CallResolution
+internal class CallResolution
 {
     /// <summary>
     /// Gets matching function symbols.

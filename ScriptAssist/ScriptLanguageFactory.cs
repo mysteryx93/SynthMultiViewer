@@ -8,17 +8,7 @@ namespace HanumanInstitute.ScriptAssist;
 /// </summary>
 public class ScriptLanguageFactory : IScriptLanguageFactory
 {
-    /// <summary>
-    /// Host-facing id for VapourSynth. Matches <c>nameof(ScriptKind.VapourSynth)</c> in Synth Multi-Viewer.
-    /// </summary>
-    public const string VapourSynth = "VapourSynth";
-
-    /// <summary>
-    /// Host-facing id for AviSynth. Matches <c>nameof(ScriptKind.AviSynth)</c> in Synth Multi-Viewer.
-    /// </summary>
-    public const string AviSynth = "AviSynth";
-
-    private readonly Dictionary<string, LanguageProfile> _profiles;
+    private readonly Dictionary<ScriptLanguage, LanguageProfile> _profiles;
 
     /// <summary>
     /// Creates the built-in VapourSynth and AviSynth profiles.
@@ -28,16 +18,17 @@ public class ScriptLanguageFactory : IScriptLanguageFactory
         IAviSynthNativeCatalog avisynth,
         IScriptDirectory avisynthAutoload,
         IIncludeSource? vapoursynthIncludes = null,
-        IIncludeSource? avisynthIncludes = null)
+        IIncludeSource? avisynthIncludes = null,
+        IPackageDirectory? vapoursynthPackages = null)
     {
         vapoursynth.CheckNotNull();
         avisynth.CheckNotNull();
         avisynthAutoload.CheckNotNull();
-        _profiles = new(StringComparer.Ordinal)
+        _profiles = new()
         {
-            [VapourSynth] = new(VapourSynth, new VapourSynthLanguage(vapoursynthIncludes),
+            [ScriptLanguage.VapourSynth] = new(new VapourSynthLanguage(vapoursynthIncludes, vapoursynthPackages),
                 new CatalogCache(new VapourSynthSymbolSource(vapoursynth))),
-            [AviSynth] = new(AviSynth, new AviSynthLanguage(avisynthIncludes),
+            [ScriptLanguage.AviSynth] = new(new AviSynthLanguage(avisynthIncludes),
                 new CatalogCache(new AviSynthSymbolSource(avisynth, avisynthAutoload, avisynthIncludes)))
         };
     }
@@ -46,39 +37,14 @@ public class ScriptLanguageFactory : IScriptLanguageFactory
     public bool IsEnabled { get; set; } = true;
 
     /// <inheritdoc />
-    public ILanguageService? Create(string language)
-    {
-        language.CheckNotNull();
-        if (!IsEnabled)
-        {
-            return null;
-        }
-
-        return _profiles.TryGetValue(language, out var profile) ? profile.Service : null;
-    }
+    public ILanguageService? Create(ScriptLanguage language) => IsEnabled ? _profiles[language].Service : null;
 
     /// <inheritdoc />
-    public void Configure(string language, string catalogKey)
+    public void Configure(ScriptLanguage language, string catalogKey)
     {
-        language.CheckNotNull();
         catalogKey.CheckNotNull();
-        if (!_profiles.TryGetValue(language, out var profile))
-        {
-            return;
-        }
-
-        var previous = profile.CatalogKey;
-        if (!IsEnabled)
-        {
-            profile.Catalog.SetKey(catalogKey);
-        }
-        else
-        {
-            profile.Catalog.Refresh(catalogKey);
-        }
-
-        profile.CatalogKey = catalogKey;
-        if (previous != catalogKey)
+        var profile = _profiles[language];
+        if (profile.Catalog.Configure(catalogKey, enumerate: IsEnabled))
         {
             profile.Service.Invalidate();
         }
@@ -89,19 +55,18 @@ public class ScriptLanguageFactory : IScriptLanguageFactory
     {
         foreach (var profile in _profiles.Values)
         {
-            profile.Catalog.Refresh(profile.CatalogKey ?? "", true);
+            profile.Catalog.Refresh();
             profile.Service.Invalidate();
         }
     }
 
     /// <inheritdoc />
-    public Task<IReadOnlyList<BrowseGroup>> BrowseAsync(string language, string text,
-        CancellationToken cancellationToken, string? documentPath = null,
-        IReadOnlyList<string>? extraPackages = null)
-    {
-        language.CheckNotNull();
-        return _profiles.TryGetValue(language, out var profile)
-            ? profile.Service.BrowseAsync(text, cancellationToken, documentPath, extraPackages)
-            : Task.FromResult<IReadOnlyList<BrowseGroup>>([]);
-    }
+    public Task<IReadOnlyList<BrowseGroup>> BrowseAsync(ScriptLanguage language, string text,
+        CancellationToken cancellationToken, string? documentPath = null) =>
+        _profiles[language].Service.BrowseAsync(text, cancellationToken, documentPath);
+
+    /// <inheritdoc />
+    public Task<InsertionPlan?> PlanInsertAsync(ScriptLanguage language, BrowseFunction function, string text, int caret,
+        CancellationToken cancellationToken, string? documentPath = null) =>
+        _profiles[language].Service.PlanInsertAsync(function, text, caret, cancellationToken, documentPath);
 }

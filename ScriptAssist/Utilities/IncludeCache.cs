@@ -6,28 +6,25 @@ namespace HanumanInstitute.ScriptAssist;
 /// Lookups, publication, clearing, and version checks are synchronized; callers
 /// keep file reading and parsing outside the lock.
 /// </summary>
-internal sealed class IncludeCache
+internal class IncludeCache<TEntry>(int pathLimit = IncludeCache<TEntry>.DefaultPathLimit)
+    where TEntry : IncludeEntry
 {
-    private const int PathLimit = 256;
+    private const int DefaultPathLimit = 256;
     private const int WorkingSetLimit = 8;
     private const long EntryByteLimit = 4 * 1024 * 1024;
     private const long PinByteLimit = 8 * 1024 * 1024;
     internal const int ImportDepthLimit = 128;
     internal const int ImportWorkLimit = 256;
+    internal const int ImportGraphLimit = (WorkingSetLimit + 1) * ImportWorkLimit;
     private readonly Lock _gate = new();
     private int _version;
-    private readonly Dictionary<(string Specifier, string? From), string?> _paths = [];
-    private readonly LinkedList<(string Specifier, string? From)> _pathOrder = new();
-    private readonly Dictionary<(string Specifier, string? From), LinkedListNode<(string Specifier, string? From)>>
-        _pathNodes = [];
-    private readonly Dictionary<string, IncludeEntry> _entries = new(StringComparer.Ordinal);
-    private readonly LinkedList<string> _entryOrder = new();
-    private readonly Dictionary<string, LinkedListNode<string>> _entryNodes = new(StringComparer.Ordinal);
+    private long _unpinnedBytes;
+    private readonly Dictionary<(string Specifier, string? From), LinkedListNode<PathLookup>> _paths = [];
+    private readonly LinkedList<PathLookup> _pathOrder = new();
+    private readonly Dictionary<string, LinkedListNode<ParsedFile>> _entries = new(StringComparer.Ordinal);
+    private readonly LinkedList<ParsedFile> _entryOrder = new();
     private readonly Dictionary<string, WorkingSet> _workingSets = new(StringComparer.Ordinal);
     private readonly LinkedList<string> _workingOrder = new();
-    private readonly HashSet<string> _pinnedEntries = new(StringComparer.Ordinal);
-    private readonly HashSet<(string Specifier, string? From)> _pinnedPaths = [];
-    private readonly Dictionary<string, long> _entryBytes = new(StringComparer.Ordinal);
 
     /// <summary>
     /// Gets a stamp that changes whenever the cache is cleared.
@@ -51,12 +48,14 @@ internal sealed class IncludeCache
         lock (_gate)
         {
             var key = (specifier, fromPath);
-            if (!_paths.TryGetValue(key, out path))
+            if (!_paths.TryGetValue(key, out var node))
             {
+                path = null;
                 return false;
             }
 
-            TouchPath(key);
+            path = node.Value.Path;
+            Promote(node);
             return true;
         }
     }
@@ -74,58 +73,43 @@ internal sealed class IncludeCache
             }
 
             var key = (specifier, fromPath);
-            _paths[key] = path;
-            TouchPath(key);
+            if (_paths.TryGetValue(key, out var node))
+            {
+                node.Value = new(key, path);
+                Promote(node);
+            }
+            else
+            {
+                _paths.Add(key, _pathOrder.AddFirst(new PathLookup(key, path)));
+            }
+
             EvictPaths();
         }
     }
 
     /// <summary>
-    /// Gets parsed exports for a resolved include path.
+    /// Gets cached declarations and import statements for a resolved include path.
     /// </summary>
-    public bool TryMembers(string path, out IReadOnlyList<Symbol> members)
+    public bool TryEntry(string path, out TEntry entry)
     {
         lock (_gate)
         {
-            if (_entries.TryGetValue(path, out var entry))
+            if (!_entries.TryGetValue(path, out var node))
             {
-                TouchEntry(path);
-                members = entry.Members;
-                return true;
-            }
-        }
-
-        members = null!;
-        return false;
-    }
-
-    /// <summary>
-    /// Gets cached declarations and dependencies for a resolved include path.
-    /// </summary>
-    public bool TryEntry(string path, out IncludeEntry entry)
-    {
-        lock (_gate)
-        {
-            if (!_entries.TryGetValue(path, out entry!))
-            {
+                entry = null!;
                 return false;
             }
 
-            TouchEntry(path);
+            entry = node.Value.Entry;
+            Promote(node);
             return true;
         }
     }
 
     /// <summary>
-    /// Stores parsed exports for a resolved include path.
+    /// Stores declarations and import statements for a resolved include path.
     /// </summary>
-    public void SetMembers(string path, IReadOnlyList<Symbol> members, int version) =>
-        SetEntry(path, new(Copy(members), []), version);
-
-    /// <summary>
-    /// Stores declarations and import dependencies for a resolved include path.
-    /// </summary>
-    public void SetEntry(string path, IncludeEntry entry, int version)
+    public void SetEntry(string path, TEntry entry, int version)
     {
         lock (_gate)
         {
@@ -134,16 +118,23 @@ internal sealed class IncludeCache
                 return;
             }
 
-            var copy = new IncludeEntry(Copy(entry.Members), Copy(entry.Dependencies));
-            var bytes = EntryBytes(copy);
+            var bytes = entry.Bytes;
             if (bytes > EntryByteLimit)
             {
                 return;
             }
 
-            _entries[path] = copy;
-            _entryBytes[path] = bytes;
-            TouchEntry(path);
+            if (_entries.TryGetValue(path, out var node))
+            {
+                ReplaceEntry(node, entry);
+                Promote(node);
+            }
+            else
+            {
+                _entries.Add(path, _entryOrder.AddFirst(new ParsedFile(path, entry)));
+                _unpinnedBytes += bytes;
+            }
+
             EvictEntries();
         }
     }
@@ -153,7 +144,7 @@ internal sealed class IncludeCache
     /// bind of that document does not cascade-reread after LRU eviction.
     /// Restores any working-set rows the LRU dropped during the bind.
     /// </summary>
-    public void Retain(string? documentPath, IReadOnlyDictionary<string, IncludeEntry> entries,
+    public void Retain(string? documentPath, IReadOnlyDictionary<string, TEntry> entries,
         IReadOnlyDictionary<(string Specifier, string? From), string?> paths, int version)
     {
         lock (_gate)
@@ -164,12 +155,24 @@ internal sealed class IncludeCache
             }
 
             var key = documentPath ?? "";
+            if (_workingSets.TryGetValue(key, out var previous))
+            {
+                if (previous.Entries.SetEquals(entries.Keys) && previous.Paths.SetEquals(paths.Keys))
+                {
+                    Touch(key, _workingOrder);
+                    return;
+                }
+            }
+            else if (entries.Count == 0 && paths.Count == 0)
+            {
+                return;
+            }
+
             var stored = new HashSet<string>(StringComparer.Ordinal);
             var pinned = 0L;
             foreach (var pair in entries)
             {
-                var copy = new IncludeEntry(Copy(pair.Value.Members), Copy(pair.Value.Dependencies));
-                var bytes = EntryBytes(copy);
+                var bytes = pair.Value.Bytes;
                 if (bytes > EntryByteLimit || pinned + bytes > PinByteLimit)
                 {
                     continue;
@@ -177,8 +180,14 @@ internal sealed class IncludeCache
 
                 pinned += bytes;
                 stored.Add(pair.Key);
-                _entries[pair.Key] = copy;
-                _entryBytes[pair.Key] = bytes;
+                if (_entries.TryGetValue(pair.Key, out var node))
+                {
+                    ReplaceEntry(node, pair.Value);
+                }
+                else
+                {
+                    _entries.Add(pair.Key, new(new ParsedFile(pair.Key, pair.Value)));
+                }
             }
 
             _workingSets[key] = new WorkingSet(stored, [..paths.Keys]);
@@ -192,7 +201,15 @@ internal sealed class IncludeCache
 
             foreach (var pair in paths)
             {
-                _paths[pair.Key] = pair.Value;
+                var lookup = new PathLookup(pair.Key, pair.Value);
+                if (_paths.TryGetValue(pair.Key, out var node))
+                {
+                    node.Value = lookup;
+                }
+                else
+                {
+                    _paths.Add(pair.Key, new(lookup));
+                }
             }
 
             RebuildPins();
@@ -236,29 +253,22 @@ internal sealed class IncludeCache
             _version++;
             _paths.Clear();
             _pathOrder.Clear();
-            _pathNodes.Clear();
             _entries.Clear();
-            _entryBytes.Clear();
             _entryOrder.Clear();
-            _entryNodes.Clear();
+            _unpinnedBytes = 0;
             _workingSets.Clear();
             _workingOrder.Clear();
-            _pinnedEntries.Clear();
-            _pinnedPaths.Clear();
         }
     }
 
-    private static void Touch<T>(T key, Dictionary<T, LinkedListNode<T>> nodes, LinkedList<T> order)
-        where T : notnull
+    // Moves a cached value to the front only while it participates in eviction.
+    private static void Promote<T>(LinkedListNode<T> node)
     {
-        if (nodes.TryGetValue(key, out var node))
+        if (node.List is { } order)
         {
             order.Remove(node);
             order.AddFirst(node);
-            return;
         }
-
-        nodes[key] = order.AddFirst(key);
     }
 
     private static void Touch(string key, LinkedList<string> order)
@@ -274,334 +284,84 @@ internal sealed class IncludeCache
         order.AddFirst(key);
     }
 
-    private void TouchEntry(string path)
+    // An entry contributes to the byte total only while its node is in the eviction list.
+    private void ReplaceEntry(LinkedListNode<ParsedFile> node, TEntry entry)
     {
-        if (_pinnedEntries.Contains(path))
+        if (node.List != null)
         {
-            UnpinNode(path, _entryNodes, _entryOrder);
-            return;
+            _unpinnedBytes += entry.Bytes - node.Value.Entry.Bytes;
         }
 
-        Touch(path, _entryNodes, _entryOrder);
+        node.Value = node.Value with { Entry = entry };
     }
 
-    private void TouchPath((string Specifier, string? From) key)
-    {
-        if (_pinnedPaths.Contains(key))
-        {
-            UnpinNode(key, _pathNodes, _pathOrder);
-            return;
-        }
-
-        Touch(key, _pathNodes, _pathOrder);
-    }
-
+    // Detaches pinned nodes without dropping their cached values.
     private void RebuildPins()
     {
-        _pinnedEntries.Clear();
-        _pinnedPaths.Clear();
+        var pinnedEntries = new HashSet<string>(StringComparer.Ordinal);
+        var pinnedPaths = new HashSet<(string Specifier, string? From)>();
         foreach (var set in _workingSets.Values)
         {
-            foreach (var path in set.Entries)
-            {
-                _pinnedEntries.Add(path);
-            }
+            pinnedEntries.UnionWith(set.Entries);
+            pinnedPaths.UnionWith(set.Paths);
+        }
 
-            foreach (var key in set.Paths)
+        foreach (var node in _entries.Values)
+        {
+            if (pinnedEntries.Contains(node.Value.Path))
             {
-                _pinnedPaths.Add(key);
+                if (node.List != null)
+                {
+                    _entryOrder.Remove(node);
+                    _unpinnedBytes -= node.Value.Entry.Bytes;
+                }
+            }
+            else if (node.List == null)
+            {
+                _entryOrder.AddFirst(node);
+                _unpinnedBytes += node.Value.Entry.Bytes;
             }
         }
 
-        foreach (var path in _entries.Keys)
+        foreach (var node in _paths.Values)
         {
-            if (_pinnedEntries.Contains(path))
+            if (pinnedPaths.Contains(node.Value.Key))
             {
-                UnpinNode(path, _entryNodes, _entryOrder);
+                node.List?.Remove(node);
             }
-            else if (!_entryNodes.ContainsKey(path))
+            else if (node.List == null)
             {
-                _entryNodes[path] = _entryOrder.AddFirst(path);
-            }
-        }
-
-        foreach (var key in _paths.Keys)
-        {
-            if (_pinnedPaths.Contains(key))
-            {
-                UnpinNode(key, _pathNodes, _pathOrder);
-            }
-            else if (!_pathNodes.ContainsKey(key))
-            {
-                _pathNodes[key] = _pathOrder.AddFirst(key);
+                _pathOrder.AddFirst(node);
             }
         }
     }
 
-    private static void UnpinNode<T>(T key, Dictionary<T, LinkedListNode<T>> nodes, LinkedList<T> order)
-        where T : notnull
-    {
-        if (!nodes.TryGetValue(key, out var node))
-        {
-            return;
-        }
-
-        order.Remove(node);
-        nodes.Remove(key);
-    }
-
+    // Evicts least-recently used entries until the unpinned byte budget is met.
     private void EvictEntries()
     {
-        while (_entryOrder.Last != null && UnpinnedBytes() > EntryByteLimit)
+        while (_unpinnedBytes > EntryByteLimit && _entryOrder.Last is { } oldest)
         {
-            var path = _entryOrder.Last.Value;
+            _entries.Remove(oldest.Value.Path);
             _entryOrder.RemoveLast();
-            _entryNodes.Remove(path);
-            _entries.Remove(path);
-            _entryBytes.Remove(path);
+            _unpinnedBytes -= oldest.Value.Entry.Bytes;
         }
     }
 
-    private long UnpinnedBytes()
-    {
-        var bytes = 0L;
-        foreach (var path in _entryOrder)
-        {
-            if (_entryBytes.TryGetValue(path, out var size))
-            {
-                bytes += size;
-            }
-        }
-
-        return bytes;
-    }
-
-    private static long EntryBytes(IncludeEntry entry)
-    {
-        var bytes = (long)entry.Members.Count * 32;
-        foreach (var symbol in entry.Members)
-        {
-            bytes += (long)symbol.Name.Length * sizeof(char);
-            if (symbol.ReturnType != null)
-            {
-                bytes += (long)symbol.ReturnType.Length * sizeof(char);
-            }
-
-            if (symbol.Parameters == null)
-            {
-                continue;
-            }
-
-            foreach (var parameter in symbol.Parameters)
-            {
-                bytes += (long)parameter.Length * sizeof(char);
-            }
-        }
-
-        foreach (var dependency in entry.Dependencies)
-        {
-            bytes += (long)dependency.Length * sizeof(char);
-        }
-
-        return bytes;
-    }
-
+    // Evicts the oldest unpinned resolutions, including negative lookups.
     private void EvictPaths()
     {
-        while (_paths.Count > PathLimit && _pathOrder.Last != null)
+        while (_paths.Count > pathLimit && _pathOrder.Last is { } oldest)
         {
-            var key = _pathOrder.Last.Value;
+            _paths.Remove(oldest.Value.Key);
             _pathOrder.RemoveLast();
-            _pathNodes.Remove(key);
-            _paths.Remove(key);
         }
     }
 
-    private static IReadOnlyList<Symbol> Copy(IReadOnlyList<Symbol> members) =>
-        members as Symbol[] ?? [..members];
+    private readonly record struct PathLookup((string Specifier, string? From) Key, string? Path);
 
-    private static IReadOnlyList<string> Copy(IReadOnlyList<string> items) =>
-        items as string[] ?? [..items];
+    private readonly record struct ParsedFile(string Path, TEntry Entry);
 
-    private sealed record WorkingSet(
+    private record WorkingSet(
         HashSet<string> Entries,
         HashSet<(string Specifier, string? From)> Paths);
-}
-
-/// <summary>
-/// Cached declarations of one include file, plus resolved files it imports.
-/// </summary>
-internal sealed record IncludeEntry(IReadOnlyList<Symbol> Members, IReadOnlyList<string> Dependencies);
-
-/// <summary>
-/// Writes include entries using the cache version captured when a bind started.
-/// </summary>
-internal readonly struct IncludeSession
-{
-    /// <summary>
-    /// Captures <paramref name="cache"/> at the current version so in-flight stores
-    /// after <see cref="IncludeCache.Clear"/> are ignored.
-    /// </summary>
-    public IncludeSession(IncludeCache? cache)
-    {
-        Cache = cache;
-        Version = cache?.Version ?? 0;
-        Complete = new(StringComparer.Ordinal);
-        Entries = new(StringComparer.Ordinal);
-        Paths = [];
-        Work = new();
-        Depth = new();
-        Limit = new();
-    }
-
-    public IncludeCache? Cache { get; }
-    public int Version { get; }
-    private Counter Work { get; }
-    private Counter Depth { get; }
-    private Counter Limit { get; }
-
-    /// <summary>
-    /// Paths whose cached graphs were already verified complete during this bind.
-    /// </summary>
-    public HashSet<string> Complete { get; }
-
-    /// <summary>
-    /// Entries loaded during this bind, independent of shared LRU eviction.
-    /// </summary>
-    public Dictionary<string, IncludeEntry> Entries { get; }
-
-    /// <summary>
-    /// Path resolutions loaded during this bind, independent of shared LRU eviction.
-    /// </summary>
-    public Dictionary<(string Specifier, string? From), string?> Paths { get; }
-
-    public bool TryPath(string specifier, string? fromPath, out string? path)
-    {
-        var key = (specifier, fromPath);
-        if (Paths.TryGetValue(key, out path))
-        {
-            return true;
-        }
-
-        if (Cache == null || !Cache.TryPath(specifier, fromPath, out path))
-        {
-            path = null;
-            return false;
-        }
-
-        Paths[key] = path;
-        return true;
-    }
-
-    public void SetPath(string specifier, string? fromPath, string? path)
-    {
-        Paths[(specifier, fromPath)] = path;
-        Cache?.SetPath(specifier, fromPath, path, Version);
-    }
-
-    public bool TryMembers(string path, out IReadOnlyList<Symbol> members)
-    {
-        if (TryEntry(path, out var entry))
-        {
-            members = entry.Members;
-            return true;
-        }
-
-        members = null!;
-        return false;
-    }
-
-    public bool TryEntry(string path, out IncludeEntry entry)
-    {
-        if (Entries.TryGetValue(path, out entry!))
-        {
-            return true;
-        }
-
-        if (Cache == null || !Cache.TryEntry(path, out entry))
-        {
-            entry = null!;
-            return false;
-        }
-
-        Entries[path] = entry;
-        return true;
-    }
-
-    public void SetMembers(string path, IReadOnlyList<Symbol> members) =>
-        SetEntry(path, new(members, []));
-
-    public void SetEntry(string path, IncludeEntry entry)
-    {
-        var copy = new IncludeEntry(Copy(entry.Members), Copy(entry.Dependencies));
-        Entries[path] = copy;
-        Cache?.SetEntry(path, copy, Version);
-    }
-
-    /// <summary>
-    /// Pins this bind's import graph on the shared cache as the document working set.
-    /// </summary>
-    public void Finish(string? documentPath) =>
-        Cache?.Retain(documentPath, Entries, Paths, Version);
-
-    /// <summary>
-    /// Gets whether this bind hit the import work limit and left graphs incomplete.
-    /// </summary>
-    public bool Limited => Limit.Value != 0;
-
-    /// <summary>
-    /// Returns whether another file can still be reserved under the import work limit.
-    /// A failed check records the graph as incomplete so it is not published.
-    /// </summary>
-    public bool CanImport()
-    {
-        if (Work.Value < IncludeCache.ImportWorkLimit && Limit.Value == 0)
-        {
-            return true;
-        }
-
-        Limit.Value = 1;
-        return false;
-    }
-
-    public bool TryImport()
-    {
-        if (!CanImport())
-        {
-            return false;
-        }
-
-        Work.Value++;
-        return true;
-    }
-
-    public bool TryDepth()
-    {
-        if (Depth.Value >= IncludeCache.ImportDepthLimit)
-        {
-            return false;
-        }
-
-        Depth.Value++;
-        return true;
-    }
-
-    public void LeaveDepth()
-    {
-        if (Depth.Value > 0)
-        {
-            Depth.Value--;
-        }
-    }
-
-    private static IReadOnlyList<Symbol> Copy(IReadOnlyList<Symbol> members) =>
-        members as Symbol[] ?? [..members];
-
-    private static IReadOnlyList<string> Copy(IReadOnlyList<string> items) =>
-        items as string[] ?? [..items];
-
-    private sealed class Counter
-    {
-        public int Value;
-    }
 }

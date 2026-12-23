@@ -26,7 +26,7 @@ public enum FrameworkStatus
 /// <summary>
 /// Reports whether a native script engine was found and which paths were detected.
 /// </summary>
-public sealed record FrameworkInstall(
+public record FrameworkInstall(
     FrameworkStatus Status,
     string? LibraryPath = null,
     IReadOnlyList<string>? PluginDirectories = null,

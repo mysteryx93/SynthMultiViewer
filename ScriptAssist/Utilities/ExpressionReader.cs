@@ -60,8 +60,10 @@ internal static class ExpressionReader
         }
 
         token.ThrowIfCancellationRequested();
-        var structure = BufferLexer.Mask(code, StructureLexer, token: token).Code;
-        var joins = StatementScanner.Joins(structure, language, token);
+        var structure = code.AsSpan().IndexOfAny('"', '\'', '#') < 0 ? code :
+            BufferLexer.Mask(code, language?.Lexer ?? StructureLexer, token: token, trackLiterals: false).Code;
+        var joins = structure.AsSpan().IndexOfAny('\r', '\n') < 0 ? [] :
+            StatementScanner.Joins(structure, language, token);
         var work = 0;
         return ParseRange(structure, 0, structure.Length, joins, language, token, 0, ref work);
     }
@@ -198,6 +200,7 @@ internal static class ExpressionReader
         var collected = new List<PathSegment>();
         var pos = position;
         var steps = 0;
+        var dotted = false;
         while (pos > min)
         {
             if ((steps++ & 4095) == 0)
@@ -222,6 +225,7 @@ internal static class ExpressionReader
             }
 
             pos--;
+            dotted = true;
             if (!SkipJoin(code, min, ref pos, joins))
             {
                 break;
@@ -275,6 +279,11 @@ internal static class ExpressionReader
         }
 
         remaining = pos;
+        if (collected.Count == 0 && dotted)
+        {
+            collected.Add(new() { Name = "", Kind = PathSegmentKind.Name });
+        }
+
         collected.Reverse();
         return collected;
     }

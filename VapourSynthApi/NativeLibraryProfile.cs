@@ -3,7 +3,7 @@ namespace HanumanInstitute.VapourSynthApi;
 /// <summary>
 /// Describes how to locate a native VapourSynth script host.
 /// </summary>
-internal sealed class NativeLibraryProfile
+internal class NativeLibraryProfile
 {
     public required string Id { get; init; }
     public required string ImportName { get; init; }

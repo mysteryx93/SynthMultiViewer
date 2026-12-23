@@ -6,7 +6,7 @@ namespace HanumanInstitute.SynthMultiViewer.Services;
 /// <summary>
 /// Copies AviSynth autoload metadata from the playback library.
 /// </summary>
-internal sealed class AviSynthNativeCatalog : IAviSynthNativeCatalog
+internal class AviSynthNativeCatalog : IAviSynthNativeCatalog
 {
     /// <inheritdoc />
     public IReadOnlyList<AviSynthFilter> Read() =>

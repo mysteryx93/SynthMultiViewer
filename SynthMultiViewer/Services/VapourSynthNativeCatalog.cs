@@ -6,7 +6,7 @@ namespace HanumanInstitute.SynthMultiViewer.Services;
 /// <summary>
 /// Copies VapourSynth API4 plugin metadata from the playback library.
 /// </summary>
-internal sealed class VapourSynthNativeCatalog : IVapourSynthNativeCatalog
+internal class VapourSynthNativeCatalog : IVapourSynthNativeCatalog
 {
     /// <inheritdoc />
     public IReadOnlyList<VapourSynthFunction> Read() =>

@@ -7,7 +7,7 @@ namespace HanumanInstitute.SynthMultiViewer.Helpers;
 /// <summary>
 /// Converts a zoom value to string, where 1 = 100%.
 /// </summary>
-public sealed class ZoomConverter : IValueConverter
+public class ZoomConverter : IValueConverter
 {
     /// <summary>
     /// Gets or sets the label used for scale-to-fit mode.

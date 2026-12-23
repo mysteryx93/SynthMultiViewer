@@ -56,7 +56,7 @@ public class AvsImportGraphTests
         Assert.Equal(["active.avs"], imports);
     }
 
-    private sealed class TempScripts : IDisposable
+    private class TempScripts : IDisposable
     {
         private readonly string _dir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
 

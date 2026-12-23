@@ -8,7 +8,7 @@ namespace HanumanInstitute.SynthMultiViewer.ViewModels;
 /// <summary>
 /// A row in the video properties window.
 /// </summary>
-public sealed class PropertyItem
+public class PropertyItem
 {
     /// <summary>
     /// Creates a property row or section header.

@@ -28,35 +28,39 @@ internal static class VapourSynthTypeWalker
 
     /// <summary>
     /// Types a right-hand side, including clip copy through <c>+</c> and <c>*</c>.
+    /// <paramref name="decided"/> reports a form that is known not to be a node, as opposed to
+    /// a call or name that could not be resolved.
     /// </summary>
     public static TypeRef Infer(string expression, DocumentBindings bindings, VapourSynthCatalogIndex index,
-        CancellationToken token = default)
+        CancellationToken token, out bool decided)
     {
         var unwrapped = ExpressionParts.UnwrapParentheses(expression);
-        if (IsInteger(unwrapped))
+        // Parentheses around nothing are an empty tuple, unlike a value that is not written yet.
+        decided = unwrapped.Length == 0 && expression.HasText() || ParameterNames.IsLambdaKeyword(unwrapped, 0) || IsCollection(unwrapped) ||
+            ExpressionParts.IndexOutsideBrackets(unwrapped, ',') >= 0;
+        if (decided)
         {
-            return VapourSynthTypes.Int;
+            return TypeRef.Unknown;
         }
 
-        if (IsFloat(unwrapped))
+        var literal = LiteralType(unwrapped);
+        if (!literal.IsUnknown)
         {
-            return VapourSynthTypes.Float;
-        }
-
-        if (unwrapped is "True" or "False")
-        {
-            return VapourSynthTypes.Bool;
-        }
-
-        if (IsStringLiteral(unwrapped))
-        {
-            return VapourSynthTypes.String;
+            return literal;
         }
 
         if (TryConditional(unwrapped, out var left, out var right))
         {
-            return CombineConditional(InferPart(left, bindings, index, token),
-                InferPart(right, bindings, index, token));
+            var whenTrue = InferPart(left, bindings, index, token);
+            var whenFalse = InferPart(right, bindings, index, token);
+            decided = !whenTrue.IsUnknown && !whenFalse.IsUnknown && whenTrue != whenFalse;
+            return decided ? TypeRef.Unknown : whenTrue.IsUnknown ? whenFalse : whenTrue;
+        }
+
+        decided = IsComparison(unwrapped);
+        if (decided)
+        {
+            return TypeRef.Unknown;
         }
 
         var parts = ExpressionParts.SplitAddMul(unwrapped);
@@ -65,8 +69,8 @@ internal static class VapourSynthTypeWalker
             return InferPart(expression, bindings, index, token);
         }
 
-        var node = TypeRef.Unknown;
-        var last = TypeRef.Unknown;
+        // Adding to a string or repeating it gives a string, whatever the other operand is.
+        var result = TypeRef.Unknown;
         foreach (var part in parts)
         {
             if (part.Length == 0)
@@ -74,23 +78,48 @@ internal static class VapourSynthTypeWalker
                 continue;
             }
 
-            last = InferPart(ExpressionParts.GroupOperand(expression, part), bindings, index, token);
-            if (VapourSynthTypes.IsNode(last))
+            var type = InferPart(ExpressionParts.GroupOperand(expression, part), bindings, index, token);
+            if (VapourSynthTypes.IsNode(type) || result.IsUnknown && type == VapourSynthTypes.String)
             {
-                node = last;
+                result = type;
             }
         }
 
-        if (!node.IsUnknown)
-        {
-            return node;
-        }
-
-        return TypeRef.Unknown;
+        return result;
     }
+
+    // Recognizes a list, dict, or set that is not indexed.
+    private static bool IsCollection(string text) =>
+        text.Length > 1 && (text[0] is '[' or '{') && FunctionHeaders.Matching(text, 0) == text.Length - 1;
+
+    // Finds an operator whose result is a bool.
+    private static bool IsComparison(string text) =>
+        text.AsSpan().IndexOfAny('<', '>', '=') >= 0 && (ExpressionParts.IndexOutsideBrackets(text, '=') >= 0 ||
+            ExpressionParts.IndexOutsideBrackets(text, '<') >= 0 || ExpressionParts.IndexOutsideBrackets(text, '>') >= 0) ||
+        ExpressionParts.KeywordOutsideBrackets(text, "not") == 0 ||
+        ExpressionParts.KeywordOutsideBrackets(text, "is") > 0 || ExpressionParts.KeywordOutsideBrackets(text, "in") > 0;
 
     private static TypeRef InferPart(string part, DocumentBindings bindings, VapourSynthCatalogIndex index,
         CancellationToken token)
+    {
+        var literal = LiteralType(part);
+        if (!literal.IsUnknown)
+        {
+            return literal;
+        }
+
+        var segments = ExpressionReader.Parse(part, token: token);
+        if (segments.Count == 0)
+        {
+            return TypeRef.Unknown;
+        }
+
+        var type = TypeOf(segments, bindings, index);
+        return type.IsRoot ? TypeRef.Unknown : type;
+    }
+
+    // Recognizes the same literal forms for whole expressions and individual branches.
+    private static TypeRef LiteralType(string part)
     {
         if (IsInteger(part))
         {
@@ -112,14 +141,7 @@ internal static class VapourSynthTypeWalker
             return VapourSynthTypes.String;
         }
 
-        var segments = ExpressionReader.Parse(part, token: token);
-        if (segments.Count == 0)
-        {
-            return TypeRef.Unknown;
-        }
-
-        var type = TypeOf(segments, bindings, index);
-        return type.IsRoot ? TypeRef.Unknown : type;
+        return TypeRef.Unknown;
     }
 
     private static bool IsInteger(string part)
@@ -152,22 +174,38 @@ internal static class VapourSynthTypeWalker
         part.IndexOf('.') >= 0 &&
         double.TryParse(part, NumberStyles.Float, CultureInfo.InvariantCulture, out _);
 
-    private static bool IsStringLiteral(string part) =>
-        part.Length >= 2 && part[0] is '"' or '\'' && part[^1] == part[0];
+    // Accepts adjacent literals, which Python joins, and rejects operators between them.
+    private static bool IsStringLiteral(string part)
+    {
+        var i = 0;
+        while (i < part.Length && part[i] is '"' or '\'')
+        {
+            if (!StatementScanner.SkipStringLiteral(part, ref i, part.Length))
+            {
+                return false;
+            }
+
+            while (i < part.Length && char.IsWhiteSpace(part[i]))
+            {
+                i++;
+            }
+        }
+
+        return i > 0 && i == part.Length;
+    }
 
     private static TypeRef ResolveName(string name, DocumentBindings bindings)
     {
-        if (bindings.Names.TryGetValue(name, out var typed))
+        if (bindings.TryName(name, out var typed))
         {
             return typed;
         }
 
-        foreach (var symbol in bindings.BufferSymbols)
+        foreach (var symbol in bindings.SymbolsNamed(name))
         {
-            if (symbol.Name.Equals(name, StringComparison.Ordinal) &&
-                (symbol.Kind == SymbolKind.Function || symbol.Parameters != null))
+            if (symbol.Kind == SymbolKind.Function || symbol.Parameters != null)
             {
-                return VapourSynthTypes.Function(symbol);
+                return new TypeRef(symbol, false);
             }
         }
 
@@ -250,30 +288,10 @@ internal static class VapourSynthTypeWalker
             return current;
         }
 
-        var snapshot = VapourSynthTypes.FunctionSymbol(current);
+        var snapshot = current.Callable;
         if (snapshot != null)
         {
             return ReturnOf(snapshot);
-        }
-
-        return TypeRef.Unknown;
-    }
-
-    private static TypeRef CombineConditional(TypeRef whenTrue, TypeRef whenFalse)
-    {
-        if (whenTrue == whenFalse)
-        {
-            return whenTrue.IsUnknown ? TypeRef.Unknown : whenTrue;
-        }
-
-        if (whenTrue.IsUnknown)
-        {
-            return whenFalse;
-        }
-
-        if (whenFalse.IsUnknown)
-        {
-            return whenTrue;
         }
 
         return TypeRef.Unknown;
@@ -283,13 +301,13 @@ internal static class VapourSynthTypeWalker
     {
         left = "";
         right = "";
-        var ifAt = KeywordAt(text, "if", 0);
+        var ifAt = ExpressionParts.KeywordOutsideBrackets(text, "if");
         if (ifAt < 0)
         {
             return false;
         }
 
-        var elseAt = KeywordAt(text, "else", ifAt + 2);
+        var elseAt = ExpressionParts.KeywordOutsideBrackets(text, "else", ifAt + 2);
         if (elseAt < 0)
         {
             return false;
@@ -298,74 +316,6 @@ internal static class VapourSynthTypeWalker
         left = text[..ifAt].Trim();
         right = text[(elseAt + 4)..].Trim();
         return left.Length > 0 && right.Length > 0;
-    }
-
-    private static int KeywordAt(string text, string word, int from)
-    {
-        var depth = 0;
-        var quote = '\0';
-        for (var i = from; i + word.Length <= text.Length; i++)
-        {
-            var c = text[i];
-            if (quote != '\0')
-            {
-                if (c == '\\' && i + 1 < text.Length)
-                {
-                    i++;
-                    continue;
-                }
-
-                if (c == quote)
-                {
-                    quote = '\0';
-                }
-
-                continue;
-            }
-
-            if (c is '"' or '\'')
-            {
-                quote = c;
-                continue;
-            }
-
-            if (c is '(' or '[' or '{')
-            {
-                depth++;
-                continue;
-            }
-
-            if (c is ')' or ']' or '}' && depth > 0)
-            {
-                depth--;
-                continue;
-            }
-
-            if (depth != 0)
-            {
-                continue;
-            }
-
-            if (!text.AsSpan(i, word.Length).Equals(word, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            if (i > 0 && BufferLexer.IsIdentifier(text[i - 1]))
-            {
-                continue;
-            }
-
-            var after = i + word.Length;
-            if (after < text.Length && BufferLexer.IsIdentifier(text[after]))
-            {
-                continue;
-            }
-
-            return i;
-        }
-
-        return -1;
     }
 
     private static TypeRef ReturnOf(Symbol symbol) => VapourSynthTypes.FromReturn(symbol.ReturnType);
@@ -389,7 +339,7 @@ internal static class VapourSynthTypeWalker
 
         if (symbol.Kind == SymbolKind.Function || symbol.Parameters != null)
         {
-            return VapourSynthTypes.Function(symbol, bound);
+            return new TypeRef(symbol, bound);
         }
 
         return ReturnOf(symbol);

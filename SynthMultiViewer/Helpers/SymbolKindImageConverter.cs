@@ -8,7 +8,7 @@ namespace HanumanInstitute.SynthMultiViewer.Helpers;
 /// <summary>
 /// Maps a browse or completion kind to the host glyph.
 /// </summary>
-public sealed class SymbolKindImageConverter : IValueConverter
+public class SymbolKindImageConverter : IValueConverter
 {
     /// <summary>
     /// Gets the shared converter instance.

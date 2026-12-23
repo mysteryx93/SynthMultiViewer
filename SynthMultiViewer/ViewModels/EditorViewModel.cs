@@ -46,10 +46,6 @@ public interface IEditorViewModel : IScriptViewModel
     /// </summary>
     void Insert(int offset, string text);
     /// <summary>
-    /// Inserts <paramref name="text"/> at <see cref="CaretOffset"/> and moves the caret to the end of the insert.
-    /// </summary>
-    void InsertAtCaret(string text);
-    /// <summary>
     /// Starts an undo group so later inserts collapse into one undo step.
     /// </summary>
     void BeginUndoGroup();
@@ -150,9 +146,6 @@ public partial class EditorViewModel : ScriptViewModel, IEditorViewModel
         CaretOffset = anchor.Offset;
         this.RaisePropertyChanged(nameof(Script));
     }
-
-    /// <inheritdoc />
-    public void InsertAtCaret(string text) => Insert(CaretOffset, text);
 
     /// <inheritdoc />
     public void BeginUndoGroup() => Document.UndoStack.StartUndoGroup();

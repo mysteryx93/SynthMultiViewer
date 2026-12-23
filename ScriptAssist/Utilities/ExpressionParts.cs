@@ -13,32 +13,10 @@ internal static class ExpressionParts
         var parts = new List<string>();
         var start = 0;
         var depth = 0;
-        var quote = '\0';
         for (var i = 0; i < expression.Length; i++)
         {
-            var c = expression[i];
-            if (quote != '\0')
-            {
-                SkipStringChar(expression, ref i, ref quote, stringEscapes);
-                continue;
-            }
-
-            if (c is '"' or '\'')
-            {
-                quote = c;
-            }
-            else if (c is '(' or '[' or '{')
-            {
-                depth++;
-            }
-            else if (c is ')' or ']' or '}')
-            {
-                if (depth > 0)
-                {
-                    depth--;
-                }
-            }
-            else if (depth == 0 && c is '+' or '*')
+            if (AtSurface(expression, ref i, expression.Length, ref depth, stringEscapes) &&
+                expression[i] is '+' or '*')
             {
                 parts.Add(expression[start..i].Trim());
                 start = i + 1;
@@ -52,32 +30,57 @@ internal static class ExpressionParts
     /// <summary>
     /// Returns the first <paramref name="symbol"/> not inside <c>()</c>, <c>[]</c>, or <c>{}</c>, or -1.
     /// </summary>
-    public static int IndexOutsideBrackets(string expression, char symbol, bool stringEscapes = true)
+    public static int IndexOutsideBrackets(string expression, char symbol, bool stringEscapes = true) =>
+        IndexOutsideBrackets(expression, symbol, 0, expression.Length, stringEscapes);
+
+    /// <summary>
+    /// Finds a top-level separator in a bounded expression span.
+    /// </summary>
+    public static int IndexOutsideBrackets(string expression, char symbol, int start, int end, bool stringEscapes = true)
     {
         var depth = 0;
-        var quote = '\0';
-        for (var i = 0; i < expression.Length; i++)
+        for (var i = start; i < end; i++)
         {
-            var c = expression[i];
-            if (quote != '\0')
+            if (AtSurface(expression, ref i, end, ref depth, stringEscapes) && expression[i] == symbol)
             {
-                SkipStringChar(expression, ref i, ref quote, stringEscapes);
-                continue;
+                return i;
             }
+        }
 
-            if (c is '"' or '\'')
+        return -1;
+    }
+
+    /// <summary>
+    /// Finds an assignment equals outside nested expressions and literals.
+    /// </summary>
+    public static int AssignmentEquals(string expression, int start, int end, bool stringEscapes = true)
+    {
+        var depth = 0;
+        var text = expression.AsSpan(start, end - start);
+        for (var i = start; i < end; i++)
+        {
+            if (AtSurface(expression, ref i, end, ref depth, stringEscapes) &&
+                expression[i] == '=' && ParameterNames.IsKeywordAssign(text, i - start))
             {
-                quote = c;
+                return i;
             }
-            else if (c is '(' or '[' or '{')
-            {
-                depth++;
-            }
-            else if (c is ')' or ']' or '}' && depth > 0)
-            {
-                depth--;
-            }
-            else if (depth == 0 && c == symbol)
+        }
+
+        return -1;
+    }
+
+    /// <summary>
+    /// Finds a Python keyword outside grouped operands and string literals.
+    /// </summary>
+    public static int KeywordOutsideBrackets(string expression, string word, int start = 0)
+    {
+        var depth = 0;
+        for (var i = start; i + word.Length <= expression.Length; i++)
+        {
+            if (AtSurface(expression, ref i, expression.Length, ref depth, stringEscapes: true) &&
+                expression.AsSpan(i).StartsWith(word, StringComparison.Ordinal) &&
+                (i == 0 || !BufferLexer.IsIdentifier(expression[i - 1])) &&
+                (i + word.Length == expression.Length || !BufferLexer.IsIdentifier(expression[i + word.Length])))
             {
                 return i;
             }
@@ -152,49 +155,35 @@ internal static class ExpressionParts
         }
 
         var depth = 0;
-        var quote = '\0';
         for (var i = start; i < end; i++)
         {
-            var c = expression[i];
-            if (quote != '\0')
+            AtSurface(expression, ref i, end, ref depth, stringEscapes);
+            if (depth == 0)
             {
-                SkipStringChar(expression, ref i, ref quote, stringEscapes);
-                continue;
-            }
-
-            if (c is '"' or '\'')
-            {
-                quote = c;
-            }
-            else if (c is '(' or '[' or '{')
-            {
-                depth++;
-            }
-            else if (c is ')' or ']' or '}' && depth > 0)
-            {
-                depth--;
-                if (depth == 0)
-                {
-                    return i == end - 1;
-                }
+                return i == end - 1;
             }
         }
 
         return false;
     }
 
-    private static void SkipStringChar(string expression, ref int i, ref char quote, bool stringEscapes)
+    // Advances over literals and tracks bracket depth before callers match a separator.
+    private static bool AtSurface(string text, ref int i, int end, ref int depth, bool stringEscapes)
     {
-        var c = expression[i];
-        if (stringEscapes && c == '\\' && i + 1 < expression.Length)
+        switch (text[i])
         {
-            i++;
-            return;
-        }
-
-        if (c == quote)
-        {
-            quote = '\0';
+            case '"' or '\'':
+                StatementScanner.SkipStringLiteral(text, ref i, end, stringEscapes, doubledQuotes: !stringEscapes);
+                i--;
+                return false;
+            case '(' or '[' or '{':
+                depth++;
+                return false;
+            case ')' or ']' or '}' when depth > 0:
+                depth--;
+                return false;
+            default:
+                return depth == 0;
         }
     }
 }

@@ -4,7 +4,7 @@ namespace HanumanInstitute.ScriptAssist;
 /// A bind-time symbol list with last-wins name replacement. The index lives only
 /// as long as this builder; freeze to a plain list when binding finishes.
 /// </summary>
-internal sealed class SymbolList : IReadOnlyList<Symbol>
+internal class SymbolList : IReadOnlyList<Symbol>
 {
     private readonly List<Symbol> _items = [];
     private readonly Dictionary<string, int> _index = new(StringComparer.Ordinal);

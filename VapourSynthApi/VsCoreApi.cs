@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace HanumanInstitute.VapourSynthApi;
 
-internal sealed class VsCoreApi
+internal class VsCoreApi
 {
     private readonly FreeNodeDelegate _freeNode;
     private readonly FreeFrameDelegate _freeFrame;

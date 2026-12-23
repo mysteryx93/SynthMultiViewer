@@ -7,7 +7,7 @@ namespace HanumanInstitute.MediaSynthUI;
 /// <summary>
 /// Plays AviSynth output through the host frame bitmap.
 /// </summary>
-internal sealed class AvsPlayback : ISynthPlayback
+internal class AvsPlayback : ISynthPlayback
 {
     private readonly ISynthPlayerSink _sink;
     private readonly Lock _gate;

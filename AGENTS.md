@@ -1,6 +1,6 @@
 # Synth Multi-Viewer — laws
 
-Language-engine invariants: [ScriptAssist/AGENTS.md](ScriptAssist/AGENTS.md). Functions Explorer: [ScriptAssist/FunctionsExplorerPlan.md](ScriptAssist/FunctionsExplorerPlan.md).
+Language-engine invariants: [ScriptAssist/AGENTS.md](ScriptAssist/AGENTS.md).
 
 ## Types
 
@@ -8,11 +8,11 @@ A class does **one job**. Unless that job changes, the class does not. Native du
 
 **One type per file.** The file name is the type name. Do not put `AviSynthIncludeSource` and `VapourSynthIncludeSource` in one `ScriptIncludeIO.cs`. Nested types stay with their owner.
 
-Do not grow a static host helper that calls the native core, maps DTOs, walks folders, and parses scripts (`ScriptCatalogs` was that). Do not explode binders and scanners into injectable services.
+Do not grow a static host helper that calls the native core, maps DTOs, walks folders, and parses scripts. Do not explode binders and scanners into injectable services.
 
 ## Collaborators
 
-Process and disk boundaries are **named roles**, not `File.ReadAllText` wrappers. Host implements `IVapourSynthNativeCatalog`, `IAviSynthNativeCatalog`, `IScriptDirectory`, `IIncludeSource`, and `IAssistSession`. Disk I/O goes through `IFileSystemService` (`ScriptAssist/Services/`, extractable), including every member already on `IFileSystem` / `IFile` / `IDirectory` / `IPath`. Tests swap a Fake (`MockFileSystem`) or Moq — not temp files, `SkipWhen(File.Exists)`, or other disk work-arounds. `System.IO` is only for values that are predictable in tests **and** missing from those interfaces (`IOException`, `FileMode`, `SearchOption`); write `System.IO.` so they stay visible. Do not remove `System.IO` from implicit usings. `IEnvironmentService` stays in the app (CLI, version, app-data folder); it is not an include or catalog collaborator. Native path probes in Api* stay on the real disk. The factory maps natives to `Symbol` and caches. `ISymbolSource` is only `CatalogCache`'s input after mapping.
+Process and disk boundaries are **named roles**, not `File.ReadAllText` wrappers. Host implements `IVapourSynthNativeCatalog`, `IAviSynthNativeCatalog`, `IScriptDirectory`, `IIncludeSource`, `IPackageDirectory`, and `IAssistSession`. Disk I/O goes through `IFileSystemService` (`ScriptAssist/Services/`, extractable), including every member already on `IFileSystem` / `IFile` / `IDirectory` / `IPath`. Tests swap a Fake (`MockFileSystem`) or Moq — not temp files, `SkipWhen(File.Exists)`, or other disk work-arounds. `System.IO` is only for values that are predictable in tests **and** missing from those interfaces (`IOException`, `FileMode`, `SearchOption`); write `System.IO.` so they stay visible. Do not remove `System.IO` from implicit usings. `IEnvironmentService` stays in the app (CLI, version, app-data folder); it is not an include or catalog collaborator. Native path probes in Api* stay on the real disk. The factory maps natives to `Symbol` and caches. `ISymbolSource` is only `CatalogCache`'s input after mapping.
 
 **Do not inject `Func<>` / `delegate` as a collaborator.** That is how production gets designed so a test can pass `() => []` and never name a type.
 

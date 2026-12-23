@@ -10,8 +10,8 @@ public class ScriptAssistServiceTests
         var service = new ScriptAssistService(new FakeSettingsProvider(), new FakeFileSystemService());
 
         Assert.True(service.IsEnabled);
-        Assert.NotNull(service.Create(ScriptLanguageFactory.VapourSynth));
-        Assert.NotNull(service.Create(ScriptLanguageFactory.AviSynth));
+        Assert.NotNull(service.Create(ScriptLanguage.VapourSynth));
+        Assert.NotNull(service.Create(ScriptLanguage.AviSynth));
     }
 
     [Fact]
@@ -49,8 +49,8 @@ public class ScriptAssistServiceTests
             IsEnabled = false
         };
 
-        service.Configure(ScriptLanguageFactory.VapourSynth, "a");
-        service.Configure(ScriptLanguageFactory.AviSynth, "b");
+        service.Configure(ScriptLanguage.VapourSynth, "a");
+        service.Configure(ScriptLanguage.AviSynth, "b");
         service.Refresh();
 
         Assert.False(service.IsEnabled);

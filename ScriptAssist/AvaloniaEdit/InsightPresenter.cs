@@ -6,7 +6,7 @@ namespace HanumanInstitute.ScriptAssist.AvaloniaEdit;
 /// <summary>
 /// Owns the overload insight popup for one editor.
 /// </summary>
-internal sealed class InsightPresenter(TextEditor editor, AssistTipSize? size = null)
+internal class InsightPresenter(TextEditor editor, AssistTipSize? size = null)
 {
     private OverloadInsightWindow? _window;
 

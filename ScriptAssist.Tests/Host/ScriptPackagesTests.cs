@@ -258,4 +258,17 @@ public class ScriptPackagesTests : TestsBase
 
         Assert.DoesNotContain("class", names);
     }
+
+    [Fact]
+    public void List_FieldsInDescription_AreIgnored()
+    {
+        var files = new FakeFileSystemService()
+            .Add("/site-packages/foo-1.0.dist-info/METADATA",
+                "Name: foo\r\nRequires-Dist: vapoursynth\r\n\r\nName: Some Person\r\n")
+            .Add("/site-packages/bar-1.0.dist-info/METADATA", "Name: bar\n\nRequires-Dist: vapoursynth\n");
+
+        var names = ScriptPackages.List(["/site-packages"], files);
+
+        Assert.Equal(["foo"], names);
+    }
 }

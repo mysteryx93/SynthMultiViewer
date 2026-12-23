@@ -5,7 +5,7 @@ namespace HanumanInstitute.SynthMultiViewer.Services;
 /// <summary>
 /// Loads default scripts from application assets.
 /// </summary>
-public sealed class DefaultScriptService : IDefaultScriptService
+public class DefaultScriptService : IDefaultScriptService
 {
     /// <inheritdoc />
     public string VapourSynth => field ??= Read("DefaultVapourSynth.vpy");
